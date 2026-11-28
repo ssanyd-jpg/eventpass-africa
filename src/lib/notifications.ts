@@ -101,7 +101,11 @@ export type NotificationType =
   // Session 41 — self-service exhibitor/vendor-space booking confirmation,
   // the EXHIBITOR_SPACE counterpart to ORDER_CONFIRMATION (see
   // handleSellTickets and TicketType.kind's schema comment).
-  | "EXHIBITOR_BOOKING_CONFIRMATION";
+  | "EXHIBITOR_BOOKING_CONFIRMATION"
+  // Session 42 — guest ticket recovery, see src/lib/ticket-recovery.ts. The
+  // EMAIL/SMS-agnostic counterpart to PHONE_VERIFICATION_CODE (which is
+  // phone/SMS-only and feeds buyer-otp account sign-in, not ticket lookup).
+  | "TICKET_RECOVERY_CODE";
 
 export type NotificationChannel = "EMAIL" | "SMS" | "WHATSAPP";
 

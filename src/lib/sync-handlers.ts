@@ -842,8 +842,12 @@ export function shapeOrder(o: any) {
 
 // Shared by handleSellTickets' idempotency lookup, its normal order.create,
 // and the immediate-payment-decline branch — all three need the same shape
-// for shapeOrder to work on the result.
-const fullOrderInclude = {
+// for shapeOrder to work on the result. Exported so src/lib/ticket-recovery.ts
+// can query orders the exact same way instead of hand-rolling a second
+// include that could drift from what shapeOrder expects (the way
+// src/app/api/sync/pull/route.ts's own independent myOrders shaping already
+// has).
+export const fullOrderInclude = {
   items: { include: { ticketType: true } },
   tickets: { include: { ticketType: true, ticketGroup: { select: { name: true } } } },
   // organizationId added for handleMarkOrderPaid's ownership check, slug

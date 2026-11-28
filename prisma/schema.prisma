@@ -52,6 +52,7 @@ model User {
   ticketPoolsCreated          TicketPool[]            @relation("TicketPoolCreator")
   ticketPoolsReceived         TicketPool[]            @relation("TicketPoolRecipient")
   poolContributions           PoolContribution[]
+  ticketRecoverySessions      TicketRecoverySession[]
 }
 
 // 6-digit SMS OTP for inline buyer signup/sign-in at checkout (see
@@ -71,6 +72,44 @@ model PhoneVerificationCode {
   createdAt  DateTime  @default(now())
 
   @@index([phone, createdAt])
+}
+
+// Guest ticket recovery — see src/lib/ticket-recovery.ts. Distinct from
+// PhoneVerificationCode (which is phone-only and feeds full account
+// creation/login via buyer-otp) because this accepts email too and must
+// never grant anything beyond "view/resend this user's own orders" — see
+// TicketRecoverySession below for why that grant deliberately isn't a
+// NextAuth session.
+model TicketRecoveryCode {
+  id         String    @id @default(cuid())
+  identifier String // normalized phone (+255...) or lowercased email
+  channel    String // "SMS" | "EMAIL"
+  codeHash   String
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([identifier, createdAt])
+}
+
+// The post-verification access grant for guest ticket recovery. Deliberately
+// NOT a NextAuth session/JWT: that would carry id: User.id (unlike the
+// vendor/sponsor-magic-link sessions, whose ids come from tables disjoint
+// from User and so can never collide with one), which would satisfy every
+// `session?.user?.id`-only check in the app — including account deletion
+// (src/app/account/settings/actions.ts) — turning an intercepted SMS/email
+// code into a full account-takeover vector instead of read-only ticket
+// access. Resolved via a bespoke httpOnly cookie carrying the raw token;
+// only its sha256 hash is persisted here, same split as VendorMagicLinkToken.
+model TicketRecoverySession {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // Every user belongs to exactly one organization, always — registration

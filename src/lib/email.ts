@@ -205,6 +205,27 @@ export async function buildExhibitorBookingConfirmationHtml(input: {
   });
 }
 
+// Guest ticket recovery (see src/lib/ticket-recovery.ts) — the EMAIL-channel
+// counterpart to generateAndSendPhoneCode's plain SMS body. No QR yet at
+// this stage (the code only unlocks the recovery session; tickets are
+// rendered after verification via the already-public qr.png route).
+export function buildTicketRecoveryCodeEmailHtml(input: { code: string }): string {
+  const baseUrl = process.env.NEXTAUTH_URL ?? "";
+  const bodyHtml = `
+    <p style="margin:0 0 4px;font-size:12px;font-weight:700;letter-spacing:0.08em;color:${EMAIL_ACCENT};text-transform:uppercase;">Find my ticket</p>
+    <h1 style="margin:0 0 16px;font-size:21px;font-weight:800;color:${EMAIL_INK};">Your verification code</h1>
+    <p style="margin:0 0 20px;font-size:14px;color:${EMAIL_INK};">Use this code to view and resend your ticket(s). It expires in 5 minutes.</p>
+    <p style="margin:0 0 20px;text-align:center;font-family:'SF Mono',Consolas,monospace;font-size:28px;font-weight:800;letter-spacing:6px;color:${EMAIL_INK};">${input.code}</p>
+    <p style="margin:0;font-size:12px;color:${EMAIL_MUTED};">If you didn't request this, you can safely ignore this email.</p>
+  `;
+
+  return renderEmailShell({
+    baseUrl,
+    previewText: "Your Chaap ticket recovery code.",
+    bodyHtml,
+  });
+}
+
 // Branded counterpart to the plain-text PASSWORD_RESET notification body
 // built in src/app/api/password-reset/request/route.ts — passed as this
 // same request's `html` field so the email matches every other branded
