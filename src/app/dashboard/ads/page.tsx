@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
+import { orgHasFeature } from "@/lib/org-features";
 import {
   getFeaturedSlotAvailability,
   getFeaturedListingHistory,
@@ -21,6 +22,9 @@ export default async function AdsDashboardPage() {
     redirect("/login?callbackUrl=/dashboard/ads");
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "ads"))) {
     redirect("/dashboard");
   }
 

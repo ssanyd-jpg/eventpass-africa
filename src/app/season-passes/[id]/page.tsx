@@ -7,7 +7,8 @@ import PurchaseForm from "./PurchaseForm";
 // Public, unauthenticated view (mirrors the resale marketplace page) —
 // buying itself requires an account, browsing doesn't. Mobile-first: this
 // is the page a fan lands on from a club's social post or a WhatsApp share.
-export default async function SeasonPassPurchasePage({ params }: { params: { id: string } }) {
+export default async function SeasonPassPurchasePage(props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const pass = await getPublicSeasonPass(params.id);
   if (!pass) notFound();
 

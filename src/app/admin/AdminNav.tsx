@@ -9,6 +9,7 @@ import { usePathname } from "next/navigation";
 const LINKS = [
   ["/admin/analytics", "Analytics"],
   ["/admin/users", "Users"],
+  ["/admin/organizations", "Organizations"],
   ["/admin/events", "Events"],
   ["/admin/orders", "Orders"],
   ["/admin/settlements", "Settlements"],

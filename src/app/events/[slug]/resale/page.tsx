@@ -11,12 +11,14 @@ import ResaleListings from "./ResaleListings";
 // "your own listing" state depends on who is looking.
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata({ params }: { params: { slug: string } }): Promise<Metadata> {
+export async function generateMetadata(props: { params: Promise<{ slug: string }> }): Promise<Metadata> {
+  const params = await props.params;
   const event = await prisma.event.findUnique({ where: { slug: params.slug }, select: { title: true } });
   return { title: event ? `Resale tickets — ${event.title} — Chaap` : "Event not found — Chaap" };
 }
 
-export default async function EventResalePage({ params }: { params: { slug: string } }) {
+export default async function EventResalePage(props: { params: Promise<{ slug: string }> }) {
+  const params = await props.params;
   const event = await prisma.event.findUnique({
     where: { slug: params.slug },
     select: { id: true, slug: true, title: true, startsAt: true, status: true, resaleEnabled: true },

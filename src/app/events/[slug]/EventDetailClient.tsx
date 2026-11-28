@@ -242,8 +242,35 @@ function EventDetailContent() {
       .filter((s) => s.qty > 0);
   }, [event, quantities]);
 
+  // Session 41 — exhibitor/vendor-space booking tiers are more of the same
+  // event.ticketTypes array (see TicketType.kind's schema comment), so
+  // selection/totalCents/placeOrder above all already work on them
+  // unchanged. Only the "select" step's rendering needs to tell them apart:
+  // grouped by exhibitorZone into their own section, shown only when the
+  // organiser has turned booking on.
+  const generalTicketTypes = useMemo(
+    () => (event ? event.ticketTypes.filter((tt) => tt.kind !== "EXHIBITOR_SPACE") : []),
+    [event]
+  );
+  const exhibitorZones = useMemo(() => {
+    if (!event) return [] as Array<[string, LocalTicketType[]]>;
+    const byZone = new Map<string, LocalTicketType[]>();
+    for (const tt of event.ticketTypes) {
+      if (tt.kind !== "EXHIBITOR_SPACE") continue;
+      const zone = tt.exhibitorZone?.trim() || "Exhibitor spaces";
+      if (!byZone.has(zone)) byZone.set(zone, []);
+      byZone.get(zone)!.push(tt);
+    }
+    return Array.from(byZone.entries());
+  }, [event]);
+
   const totalCents = selection.reduce((sum, s) => sum + currentTierPriceCents(s.tt) * s.qty, 0);
   const totalQty = selection.reduce((sum, s) => sum + s.qty, 0);
+  // Session 41 — mirrors handleSellTickets' own mixed-cart rejection
+  // server-side; caught here too so the buyer sees why Continue is
+  // disabled instead of selecting both and only finding out at checkout.
+  const hasMixedCart =
+    selection.some((s) => s.tt.kind === "EXHIBITOR_SPACE") && selection.some((s) => s.tt.kind !== "EXHIBITOR_SPACE");
   // No mobile money to collect when every selected ticket type is free —
   // skip the payment step's network/phone fields and AirPay entirely, and
   // go straight to a PAID order (see placeOrder below and handleSellTickets
@@ -525,7 +552,7 @@ function EventDetailContent() {
               )}
 
               <div className="space-y-4">
-                {event.ticketTypes.map((tt) => {
+                {generalTicketTypes.map((tt) => {
                   const remaining = tt.quantityTotal - tt.quantitySold;
                   const isSoldOut = remaining <= 0;
                   const isLowStock = !isSoldOut && tt.quantityTotal > 0 && remaining / tt.quantityTotal <= 0.2;
@@ -651,6 +678,76 @@ function EventDetailContent() {
                 })}
               </div>
 
+              {event.exhibitorBookingEnabled && exhibitorZones.length > 0 && (
+                <div className="mt-6 border-t border-border pt-5">
+                  <h3 className="mb-1 font-semibold">Book exhibition space</h3>
+                  <p className="mb-4 text-xs text-muted">
+                    Self-service booth/table/stall booking — paid instantly, separate from your ticket(s) above.
+                  </p>
+                  <div className="space-y-5">
+                    {exhibitorZones.map(([zone, spaceTypes]) => (
+                      <div key={zone}>
+                        <p className="mb-2 text-sm font-medium">{zone}</p>
+                        <div className="space-y-3">
+                          {spaceTypes.map((tt) => {
+                            const remaining = tt.quantityTotal - tt.quantitySold;
+                            const isSoldOut = remaining <= 0;
+                            const qty = quantities[tt.id] ?? 0;
+                            return (
+                              <div
+                                key={tt.id}
+                                className={`rounded-lg border border-border p-3 ${isSoldOut ? "opacity-60" : ""}`}
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <div>
+                                    <div className="flex items-center gap-2">
+                                      <p className="font-medium">{tt.dimensionsLabel || tt.name}</p>
+                                      {isSoldOut && (
+                                        <span className="pill border-danger/40 bg-danger/10 !py-0.5 text-[10px] text-danger">
+                                          {t("event.soldOut")}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-sm text-muted">{formatCents(tt.priceCents, event.currency)}</p>
+                                    {!isSoldOut && (
+                                      <p className="text-xs text-muted">{t("event.leftSuffix", { count: remaining })}</p>
+                                    )}
+                                    {!!tt.staffPassesPerSpace && (
+                                      <p className="text-xs text-muted">
+                                        +{tt.staffPassesPerSpace} exhibitor staff pass{tt.staffPassesPerSpace === 1 ? "" : "es"} included
+                                      </p>
+                                    )}
+                                  </div>
+                                  {!isSoldOut && (
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        className="btn-secondary h-8 w-8 !rounded-full !p-0"
+                                        disabled={qty <= 0}
+                                        onClick={() => setQty(tt.id, qty - 1, remaining)}
+                                      >
+                                        −
+                                      </button>
+                                      <span className="w-5 text-center text-sm">{qty}</span>
+                                      <button
+                                        className="btn-secondary h-8 w-8 !rounded-full !p-0"
+                                        disabled={remaining <= 0 || qty >= remaining}
+                                        onClick={() => setQty(tt.id, qty + 1, remaining)}
+                                      >
+                                        +
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {isGroup && totalQty > 0 && (
                 <div className="mt-5 border-t border-border pt-4">
                   <p className="label">{t("event.memberNamesLabel")}</p>
@@ -677,13 +774,18 @@ function EventDetailContent() {
                   block from lg up, where the whole panel is already
                   lg:sticky in the viewport. */}
               <div className="sticky bottom-0 -mx-5 -mb-5 mt-5 border-t border-border bg-surface p-4 lg:static lg:mx-0 lg:mb-0 lg:border-0 lg:bg-transparent lg:p-0">
+                {hasMixedCart && (
+                  <p className="mb-2 text-xs text-danger">
+                    Exhibitor space bookings can&apos;t be combined with tickets in one order — book them separately.
+                  </p>
+                )}
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-muted">{t("event.total")}</span>
                   <span className="font-semibold">{formatCents(totalCents, event.currency)}</span>
                 </div>
                 <button
                   className="btn-primary mt-4 w-full"
-                  disabled={totalQty === 0 || !groupReady}
+                  disabled={totalQty === 0 || !groupReady || hasMixedCart}
                   onClick={() => setStep(hasQuestionsStep ? "questions" : "confirm")}
                 >
                   {t("event.continue")}

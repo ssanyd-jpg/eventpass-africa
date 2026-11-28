@@ -6,7 +6,8 @@ import RenewalActions from "./RenewalActions";
 // Public, no login required — the token itself is the credential (see
 // season-renewal.ts). Mobile-first: this is opened straight from the
 // renewal offer's WhatsApp message on a phone.
-export default async function RenewalPage({ params }: { params: { token: string } }) {
+export default async function RenewalPage(props: { params: Promise<{ token: string }> }) {
+  const params = await props.params;
   const status = await getRenewalOfferStatus(params.token);
   if (!status) notFound();
 

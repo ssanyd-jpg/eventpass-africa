@@ -6,7 +6,8 @@ import { slugify } from "@/lib/format";
 // CSV export of the exhibitor's own captured leads (point 4) — same VENDOR-
 // session-matching-vendorId auth as /api/vendor/[vendorId]/dashboard beside
 // it: only that vendor's own session can export their own leads.
-export async function GET(_request: Request, { params }: { params: { vendorId: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ vendorId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (session?.user?.role !== "VENDOR" || session.user.vendorId !== params.vendorId) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });

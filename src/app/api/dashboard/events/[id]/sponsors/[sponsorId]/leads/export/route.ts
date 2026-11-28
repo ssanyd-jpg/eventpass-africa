@@ -9,7 +9,11 @@ import { slugify } from "@/lib/format";
 // all-sponsors export: the downstream recipient of this file is the
 // sponsor themselves, and a combined export risks leaking one sponsor's
 // leads into a file meant for another.
-export async function GET(_request: Request, { params }: { params: { id: string; sponsorId: string } }) {
+export async function GET(
+  _request: Request,
+  props: { params: Promise<{ id: string; sponsorId: string }> }
+) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

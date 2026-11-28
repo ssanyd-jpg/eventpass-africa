@@ -8,7 +8,11 @@ import { prisma } from "@/lib/prisma";
 // ids standing in for a session). Only low-sensitivity fields are returned
 // — no phone, no notes — since this URL is shared over WhatsApp and may
 // sit in chat history indefinitely.
-export async function GET(_request: Request, { params }: { params: { eventId: string; volunteerId: string } }) {
+export async function GET(
+  _request: Request,
+  props: { params: Promise<{ eventId: string; volunteerId: string }> }
+) {
+  const params = await props.params;
   const volunteer = await prisma.volunteer.findUnique({
     where: { id: params.volunteerId },
     include: { event: { select: { id: true, title: true } } },

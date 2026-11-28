@@ -5,6 +5,7 @@ import { checkAndTrackDevice } from "@/lib/device-handlers";
 import { getPendingSurveysForBuyer } from "@/lib/survey-handlers";
 import { getRecommendedEventIdsForBuyer } from "@/lib/recommendations";
 import { logIfSlow } from "@/lib/perf-log";
+import { deriveTicketSecret, isTicketRotationConfigured } from "@/lib/ticket-rotation";
 
 // Session 22 — every table below except the five explicitly marked
 // "full-replace" (pendingSurveys, recommendedEventIds, credentials,
@@ -99,6 +100,10 @@ export async function GET(request: Request) {
     vendorApplicationsOpen: e.vendorApplicationsOpen,
     vendorStallFeeCents: e.vendorStallFeeCents,
     waitlistEnabled: e.waitlistEnabled,
+    rotatingQrEnabled: e.rotatingQrEnabled,
+    // Session 41 — see TicketType.kind's schema comment.
+    exhibitorBookingEnabled: e.exhibitorBookingEnabled,
+    exhibitorBookingCutoffHours: e.exhibitorBookingCutoffHours,
     organizationId: e.organizationId,
     organizerName: e.organization.name,
     // Session 39 — Case A branding override; see Organization.displayName's
@@ -106,7 +111,14 @@ export async function GET(request: Request) {
     organizationDisplayName: e.organization.displayName ?? null,
     createdAt: e.createdAt.toISOString(),
     updatedAt: e.updatedAt.toISOString(),
-    ticketTypes: e.ticketTypes.map((tt) => ({
+    // Session 41 — EXHIBITOR_STAFF_PASS companion rows are server-internal
+    // bookkeeping only (see TicketType.kind's schema comment) and must never
+    // reach a buyer-facing surface — same filter as shapeEvent in
+    // sync-handlers.ts (this route hand-rolls its own shaping rather than
+    // calling that function, so the filter has to be repeated here).
+    ticketTypes: e.ticketTypes
+      .filter((tt) => tt.kind !== "EXHIBITOR_STAFF_PASS")
+      .map((tt) => ({
       id: tt.id,
       clientId: tt.clientId,
       name: tt.name,
@@ -124,6 +136,10 @@ export async function GET(request: Request) {
         priceCents: pt.priceCents,
       })),
       physicalCapacity: tt.physicalCapacity,
+      kind: tt.kind ?? "GENERAL",
+      exhibitorZone: tt.exhibitorZone ?? null,
+      dimensionsLabel: tt.dimensionsLabel ?? null,
+      staffPassesPerSpace: tt.staffPassesPerSpace ?? 0,
     })),
     vendors: e.vendors,
     waiverText: e.waiverText ?? null,
@@ -199,6 +215,16 @@ export async function GET(request: Request) {
       orderBy: { createdAt: "desc" },
     });
 
+    // Precomputed once, outside the shaping map below — crypto.subtle is
+    // promise-based, so these can't be derived inline inside a plain
+    // Array.map. One HMAC per ticket in this payload, not per request.
+    const ticketSecretsById = new Map<string, string>();
+    if (isTicketRotationConfigured()) {
+      const allTicketIds = myOrders.flatMap((o) => o.tickets.map((t) => t.id));
+      const derived = await Promise.all(allTicketIds.map(async (id) => [id, await deriveTicketSecret(id)] as const));
+      for (const [id, secret] of derived) ticketSecretsById.set(id, secret);
+    }
+
     payload.myOrders = myOrders.map((o) => ({
       id: o.id,
       clientId: o.clientId,
@@ -217,6 +243,10 @@ export async function GET(request: Request) {
         ticketTypeName: i.ticketType.name,
         quantity: i.quantity,
         unitPriceCents: i.unitPriceCents,
+        // Session 41 — see TicketType.kind's schema comment. Lets the
+        // vendors dashboard page build its "Exhibitor space bookings"
+        // section from already-synced local data, no new endpoint needed.
+        ticketTypeKind: i.ticketType.kind ?? "GENERAL",
       })),
       tickets: o.tickets.map((t) => ({
         id: t.id,
@@ -231,6 +261,14 @@ export async function GET(request: Request) {
         ticketGroupId: t.ticketGroupId ?? null,
         ticketGroupName: t.ticketGroup?.name ?? null,
         groupMemberName: t.groupMemberName ?? null,
+        // Lets a device compute/verify this ticket's rotating QR proof
+        // (src/lib/ticket-rotation.ts) fully offline — never the master
+        // TICKET_QR_ROTATION_SECRET itself. This same `myOrders` query
+        // already hands every ticket row at this organization's events to
+        // its gate-scanning devices (the third OR arm above), so a scanning
+        // device only ever gains the ability to verify tickets it already
+        // had legitimate visibility into, never the whole platform's.
+        ticketSecret: ticketSecretsById.get(t.id) ?? null,
       })),
       waiverText: o.waiverText ?? null,
       waiverAcceptedAt: o.waiverAcceptedAt ? o.waiverAcceptedAt.toISOString() : null,

@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents } from "@/lib/format";
 import {
   trendWindowStart,
@@ -34,6 +35,9 @@ export default async function OrganizerAnalyticsPage() {
   // Middleware already redirects GATE_CREW away from this route — this is
   // defense-in-depth (see src/middleware.ts).
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "analytics"))) {
     redirect("/dashboard");
   }
 

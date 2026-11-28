@@ -6,7 +6,8 @@ import { settlePoolContribution } from "@/lib/ticket-pool";
 // Polled by the contributor's own browser while their STK push is pending —
 // same role as /api/wallet-transfer's status checks. Only the contributor
 // who made this specific contribution can poll it.
-export async function POST(_request: Request, { params }: { params: { id: string } }) {
+export async function POST(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in required." }, { status: 401 });

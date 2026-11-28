@@ -478,7 +478,11 @@ export default function OrderConfirmation({ order }: { order: LocalOrder }) {
                 )}
               </div>
               <div className="flex flex-col items-center gap-3 p-4 sm:flex-row sm:items-center">
-                <TicketQr code={t.code} size={220} />
+                <TicketQr
+                  code={t.code}
+                  size={220}
+                  rotatingSecret={event?.rotatingQrEnabled ? t.ticketSecret ?? null : null}
+                />
                 <div className="text-center sm:text-left">
                   <p className="font-mono text-2xl font-bold tracking-widest text-accent-hover">{t.code}</p>
                   <p className="mt-1 text-xs text-muted">Show this QR code or code at the gate for entry.</p>

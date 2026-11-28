@@ -118,6 +118,26 @@ model Organization {
   // an event" (see isOrganiser in Navbar.tsx, which checks both).
   isAttendeeOrg Boolean @default(false)
 
+  // White-label feature gating (the Tikafrica-style external reseller
+  // question flagged as unresolved above — now being resolved). Two fields,
+  // not one nullable array: Prisma scalar lists can't be nullable, so
+  // "unrestricted" has to be its own flag rather than enabledFeatures being
+  // null. isFeatureRestricted defaults to false, so every org that exists
+  // today — and every organizer signing up directly with Chaap, not through
+  // a white-label reseller — keeps full, unrestricted platform access with
+  // zero migration work; enabledFeatures is only ever consulted when this
+  // is true. When true, enabledFeatures is an allowlist (not a denylist) of
+  // feature keys from the closed set in src/lib/features.ts (plain strings,
+  // same "add a value, no migration" convention as MobileMoneyAccount.provider
+  // — a reseller contract changing shouldn't need a schema change). Must be
+  // enforced at each gated API route/handler via hasFeature(org, key), the
+  // same check regardless of whether the caller is the UI or a direct API
+  // call — hiding a nav item is not enforcement, since a client with their
+  // own branded frontend could otherwise call a disabled feature's endpoint
+  // directly.
+  isFeatureRestricted Boolean  @default(false)
+  enabledFeatures     String[] @default([])
+
   membership          OrganizationMembership[]
   invites             OrganizationInvite[]
   events              Event[]
@@ -585,6 +605,28 @@ model TicketTransfer {
   fromUser   User   @relation("TicketTransfersSent", fields: [fromUserId], references: [id], onDelete: Cascade)
 }
 
+// Written only on a RE-scan (ticket.checkedIn already true when handleCheckIn
+// runs) — the first, successful check-in isn't logged here, this is purely
+// the "same ticket code presented twice" fraud signal, the strongest live
+// indicator of a shared/screenshotted ticket. eventId is denormalized off
+// ticket.eventId so the live event dashboard can query by event without
+// joining through ticket on every page load.
+model TicketScanAttempt {
+  id              String   @id @default(cuid())
+  scannedByUserId String
+  scannedByName   String
+  deviceId        String?
+  createdAt       DateTime @default(now())
+
+  ticketId String
+  ticket   Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  eventId String
+
+  @@index([eventId, createdAt])
+  @@index([ticketId, createdAt])
+}
+
 // Session 32 — peer-to-peer ticket resale. status is ACTIVE | SOLD | CANCELLED
 // | EXPIRED (plain-string convention). ticketId is unique: a ticket has at
 // most ONE listing row for its whole life, and once that row is SOLD the
@@ -875,6 +917,25 @@ model Event {
   // banner on the event dashboard (see shouldShowRevokeBanner) — purely a
   // UI acknowledgement, doesn't touch whatsappGroupLink itself.
   whatsappGroupLinkRevokedAt DateTime?
+  // Organiser opt-in — when true, a ticket viewed in-app (TicketQr.tsx)
+  // shows a rotating freshness proof alongside the static code, refreshed
+  // every ~45s (see src/lib/ticket-rotation.ts). Off by default: a static
+  // QR/manually-typed code/emailed QR all keep working unchanged regardless
+  // of this flag — the rotating proof is an additive check handleCheckIn
+  // only applies when one is actually present in the scan payload.
+  rotatingQrEnabled          Boolean   @default(false)
+  // Session 41 — organiser opt-in for self-service exhibitor/vendor-space
+  // booking (distinct from the existing approval-gated vendorApplicationsOpen
+  // flow, which is untouched by this and keeps working independently). When
+  // true, the public event page renders a zone-grouped booking section for
+  // every TicketType with kind="EXHIBITOR_SPACE" (see EventDetailClient.tsx).
+  // Off by default: zero behavior change for any existing event.
+  exhibitorBookingEnabled    Boolean   @default(false)
+  // Hours before startsAt that self-service booking stops accepting new
+  // purchases against an EXHIBITOR_SPACE ticket type — same "0 disables the
+  // cutoff entirely" semantics as waitlistCutoffHours above. Enforced
+  // server-side in handleSellTickets, not just hidden client-side.
+  exhibitorBookingCutoffHours Int      @default(0)
   createdAt                  DateTime  @default(now())
   updatedAt                  DateTime  @updatedAt
 
@@ -1126,6 +1187,35 @@ model TicketType {
   // capacity, or the reverse. null = no crowd-density monitoring for this
   // ticket type (see checkDensityThresholds in src/lib/crowd-density.ts).
   physicalCapacity Int?
+  // Session 41 — GENERAL (default, every existing row) | EXHIBITOR_SPACE (an
+  // organiser-authored, buyer-purchasable booth/table/stall tier, grouped
+  // for display by exhibitorZone) | EXHIBITOR_STAFF_PASS (a server-
+  // synthesized, zero-price companion row auto-managed alongside exactly
+  // one EXHIBITOR_SPACE row via parentSpaceTicketTypeId below — never
+  // created or edited directly by an organiser, and filtered out of every
+  // buyer-facing surface in shapeEvent). Plain-string convention, same as
+  // pricingStrategy above.
+  kind                    String      @default("GENERAL")
+  // Display grouping label for EXHIBITOR_SPACE rows only, e.g. "Food &
+  // Culinary Village" — the public page groups ticket types sharing a zone
+  // into one card. Named distinctly from physicalCapacity's "zone" language
+  // above (which is about check-in/crowd-density scoping, not display
+  // grouping) to avoid overloading the term. null/unused otherwise.
+  exhibitorZone           String?
+  // Display size/tier label for EXHIBITOR_SPACE rows only, e.g. "6m x 3m",
+  // "1 table" — shown instead of/alongside name on the booking card.
+  dimensionsLabel         String?
+  // EXHIBITOR_SPACE only: how many EXHIBITOR_STAFF_PASS tickets are
+  // auto-issued per unit purchased (see handleSellTickets's fan-out). 0 = no
+  // bundled passes. Kept in sync with the companion row's quantityTotal
+  // (quantityTotal * staffPassesPerSpace) by handleEditEvent.
+  staffPassesPerSpace     Int         @default(0)
+  // Set only on the auto-managed EXHIBITOR_STAFF_PASS companion row,
+  // pointing back at the EXHIBITOR_SPACE row it's bundled with. @unique
+  // enforces at most one companion per space type.
+  parentSpaceTicketTypeId String?     @unique
+  parentSpaceTicketType   TicketType? @relation("SpaceStaffPassCompanion", fields: [parentSpaceTicketTypeId], references: [id], onDelete: Cascade)
+  staffPassTicketType     TicketType? @relation("SpaceStaffPassCompanion")
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -1138,6 +1228,11 @@ model TicketType {
   pricingTiers    PricingTier[]
   loyaltyRewards  LoyaltyReward[]
   ticketPools     TicketPool[]
+
+  // Session 41 — the public booking page and organiser analytics both
+  // filter/group by (eventId, kind); no index existed on kind at all before
+  // this (same reasoning as Event's own [status, startsAt] index above).
+  @@index([eventId, kind])
 }
 
 // Session 27 — one price step for a TIERED TicketType. fromQuantity is the
@@ -1309,6 +1404,13 @@ model Order {
   discountCodeText       String?
   discountTicketTypeName String?
   discountCents          Int           @default(0)
+  // The mobile-money number checkout collected for an AIRPAY_ONLINE payment
+  // (same value sync-handlers.ts already opportunistically writes onto
+  // User.phone) — persisted per-order, not just overwritten on the user,
+  // so a purchase-velocity check (src/lib/purchase-velocity.ts) can look
+  // across orders instead of only each user's current phone. Nullable:
+  // only ever populated when checkout actually collected a phone.
+  buyerPhone             String?
   // Airpay real-payment collection (status can also be "PENDING" awaiting
   // STK-push confirmation, "PAYMENT_FAILED" if declined/timed out, or
   // "CANCELLED" if the buyer gave up waiting (see handleCancelPendingOrder)
@@ -1464,6 +1566,7 @@ model Ticket {
   transfers          TicketTransfer[]
   listing            TicketListing?
   loyaltyRedemptions LoyaltyRedemption[]
+  scanAttempts       TicketScanAttempt[]
 
   // Session 22 — every analytics/live-monitoring fetcher (getLiveEventData,
   // getOrganizerAnalyticsData, getPlatformAnalyticsData) filters tickets by

@@ -8,7 +8,8 @@ import { firstNameOf } from "@/lib/wallet-transfer";
 // shared link can see enough to decide whether to contribute, before
 // signing in or signing up. Never exposes contributors' identities or
 // individual contribution amounts, only the running total.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   await expirePoolsOpportunistically();
 
   const pool = await prisma.ticketPool.findUnique({

@@ -6,7 +6,8 @@ import { redeemReward } from "@/lib/loyalty-rewards";
 // (see redeemReward's own comment) — this page-level route doesn't collect
 // one, so WALLET_CREDIT falls back to whichever LIVE event of the reward's
 // organiser the attendee has the soonest-starting wallet at.
-export async function POST(_request: Request, { params }: { params: { rewardId: string } }) {
+export async function POST(_request: Request, props: { params: Promise<{ rewardId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in required." }, { status: 401 });

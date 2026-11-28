@@ -8,13 +8,14 @@ import { CURRENCY_CODES, DEFAULT_CURRENCY } from "@/lib/currency";
 import { getActivePaymentProvider } from "@/lib/payments";
 import { verifyAirpayOrder } from "@/lib/payments/airpay";
 import { normalizeTanzaniaPhone } from "@/lib/sms";
-import { buildOrderConfirmationHtml } from "@/lib/email";
+import { buildOrderConfirmationHtml, buildExhibitorBookingConfirmationHtml } from "@/lib/email";
 import { computeGunTimeOffsetSeconds, computeSplitTimeSeconds } from "@/lib/timing";
 import { EVENT_TYPES } from "@/lib/event-modes";
 import { releaseWaitlistCapacity, convertWaitlistEntry, sendWaitlistClosureNotifications } from "@/lib/waitlist";
 import { currentPriceCents, validatePricingTiers } from "@/lib/pricing";
 import { sendGroupInvite } from "@/lib/whatsapp-group";
 import { dictionaries, type Locale, type TranslationKey } from "@/lib/i18n";
+import { deriveTicketSecret, verifyRotatingProof, parseScannedTicketCode } from "@/lib/ticket-rotation";
 
 // Pure server-side template lookup, same pattern as waitlist.ts/
 // post-event-memory.ts's own local translate() — no per-user locale exists
@@ -188,17 +189,30 @@ export const payloadSchemas = {
           // Session 29 — see TicketType.physicalCapacity's schema comment.
           // null clears it (no more density monitoring for this zone).
           physicalCapacity: z.number().int().min(0).nullable().optional(),
+          // Session 41 — see TicketType.kind's schema comment. Deliberately
+          // excludes "EXHIBITOR_STAFF_PASS" — a client can never create or
+          // edit a companion row directly, only handleEditEvent itself does.
+          kind: z.enum(["GENERAL", "EXHIBITOR_SPACE"]).optional(),
+          exhibitorZone: z.string().max(80).nullable().optional(),
+          dimensionsLabel: z.string().max(60).nullable().optional(),
+          staffPassesPerSpace: z.number().int().min(0).max(50).optional(),
         })
       )
       .optional(),
     vendorApplicationsOpen: z.boolean().optional(),
     vendorStallFeeCents: z.number().int().min(0).optional(),
+    // Session 41 — see Event.exhibitorBookingEnabled's schema comment.
+    exhibitorBookingEnabled: z.boolean().optional(),
+    exhibitorBookingCutoffHours: z.number().int().min(0).optional(),
     waiverText: z.string().max(8000).nullable().optional(),
     // Session 11 — optional end datetime and the carry-over opt-in toggle.
     endsAt: z.string().nullable().optional(),
     carryOverEnabled: z.boolean().optional(),
     // Session 37 — organiser opt-in for peer-to-peer wallet transfers.
     transferEnabled: z.boolean().optional(),
+    // Organiser opt-in for the rotating in-app ticket QR — see
+    // src/lib/ticket-rotation.ts.
+    rotatingQrEnabled: z.boolean().optional(),
     // Session 12 — GENERAL | MARATHON | CONFERENCE. Session 14 added
     // FOOTBALL (display-only, no dedicated tooling — unlike MARATHON).
     // Session 22 added CONCERT | FESTIVAL — see EVENT_TYPES in event-modes.ts,
@@ -703,12 +717,22 @@ export function shapeEvent(e: any, organizerName: string, orgDisplayName?: strin
     // Session 26 — same "missing here wipes it on every round-trip" fix as
     // eventType/gunStartAt above.
     waitlistEnabled: e.waitlistEnabled ?? false,
+    // Session 41 — see TicketType.kind's schema comment.
+    exhibitorBookingEnabled: e.exhibitorBookingEnabled ?? false,
+    exhibitorBookingCutoffHours: e.exhibitorBookingCutoffHours ?? 0,
     organizationId: e.organizationId,
     organizerName,
     organizationDisplayName: orgDisplayName ?? null,
     createdAt: e.createdAt.toISOString(),
     updatedAt: e.updatedAt.toISOString(),
-    ticketTypes: e.ticketTypes.map((tt: any) => ({
+    // Session 41 — EXHIBITOR_STAFF_PASS companion rows are server-internal
+    // bookkeeping only (see TicketType.kind's schema comment) and must never
+    // reach a buyer-facing surface: filtered out here before anything else
+    // touches this array (public pull, event-editor pull, etc. all go
+    // through shapeEvent).
+    ticketTypes: e.ticketTypes
+      .filter((tt: any) => tt.kind !== "EXHIBITOR_STAFF_PASS")
+      .map((tt: any) => ({
       id: tt.id,
       clientId: tt.clientId,
       name: tt.name,
@@ -728,6 +752,11 @@ export function shapeEvent(e: any, organizerName: string, orgDisplayName?: strin
       })),
       // Session 29 — see TicketType.physicalCapacity's schema comment.
       physicalCapacity: tt.physicalCapacity ?? null,
+      // Session 41 — see TicketType.kind's schema comment.
+      kind: tt.kind ?? "GENERAL",
+      exhibitorZone: tt.exhibitorZone ?? null,
+      dimensionsLabel: tt.dimensionsLabel ?? null,
+      staffPassesPerSpace: tt.staffPassesPerSpace ?? 0,
     })),
     // Public summary shape only (approved vendors, no contact info) — this
     // is the same `events` Dexie table the public pull writes to, so the
@@ -770,6 +799,8 @@ export function shapeOrder(o: any) {
       ticketTypeName: i.ticketType.name,
       quantity: i.quantity,
       unitPriceCents: i.unitPriceCents,
+      // Session 41 — see TicketType.kind's schema comment.
+      ticketTypeKind: i.ticketType.kind ?? "GENERAL",
     })),
     tickets: o.tickets.map((t: any) => ({
       id: t.id,
@@ -820,7 +851,9 @@ const fullOrderInclude = {
   // "Date: ..." line in the WhatsApp order-confirmation message (Session
   // 24) — shapeOrder itself reads none of these, so this is a no-op for
   // every other existing caller.
-  event: { select: { id: true, clientId: true, title: true, organizationId: true, slug: true, startsAt: true } },
+  event: {
+    select: { id: true, clientId: true, title: true, organizationId: true, slug: true, startsAt: true, rotatingQrEnabled: true },
+  },
   registrationAnswers: { include: { question: true } },
 } as const;
 
@@ -862,11 +895,40 @@ export async function handleSellTickets(userId: string, payload: any) {
 
   const items = payload.items as Array<{ ticketTypeId: string; quantity: number; codes?: string[] }>;
 
+  // Session 41 — resolved once, outside the transaction, for two cross-cart
+  // checks that need to see every item's kind at once rather than one at a
+  // time: (a) reject a cart mixing EXHIBITOR_SPACE with GENERAL items, which
+  // keeps "which confirmation template fires" below unambiguous, and (b) the
+  // booking-cutoff check, which must only ever apply to exhibitor-space
+  // purchases. Checked server-side (never trusting a client-side-only
+  // "booking closed" UI state), same discipline as the waiver check above.
+  const itemTicketTypeKinds = await prisma.ticketType.findMany({
+    where: { id: { in: items.map((i) => i.ticketTypeId) } },
+    select: { id: true, kind: true },
+  });
+  const kindById = new Map(itemTicketTypeKinds.map((tt) => [tt.id, tt.kind ?? "GENERAL"]));
+  const hasExhibitorSpaceItem = items.some((i) => kindById.get(i.ticketTypeId) === "EXHIBITOR_SPACE");
+  const hasGeneralItem = items.some((i) => kindById.get(i.ticketTypeId) !== "EXHIBITOR_SPACE");
+  if (hasExhibitorSpaceItem && hasGeneralItem) {
+    return { ok: false, reason: "MIXED_CART_NOT_SUPPORTED" };
+  }
+  if (hasExhibitorSpaceItem && event.exhibitorBookingCutoffHours > 0) {
+    const cutoff = new Date(event.startsAt.getTime() - event.exhibitorBookingCutoffHours * 3600_000);
+    if (new Date() > cutoff) {
+      return { ok: false, reason: "EXHIBITOR_BOOKING_CLOSED" };
+    }
+  }
+
   // AIRPAY_ONLINE charges the buyer BEFORE any inventory is touched — a
   // hard-declined charge (e.g. no phone number) must never reserve tickets.
   // Mirrors handleTopupWallet's exact ordering: initiateCharge happens
   // outside/before the inventory-mutating $transaction.
   let charge: { status: "PAID" | "PENDING" | "FAILED"; reference: string; message?: string } | null = null;
+  // Persisted on the order itself (see Order.buyerPhone's schema comment) so
+  // src/lib/purchase-velocity.ts can look across orders, not just each
+  // user's current (overwritable) User.phone. null for anything that never
+  // collected a checkout phone (OFFLINE_DEFERRED, free tickets, POOL).
+  let buyerPhone: string | null = null;
   if (payload.paymentMethod === "AIRPAY_ONLINE") {
     let precheckTotalCents = 0;
     for (const item of items) {
@@ -893,6 +955,7 @@ export async function handleSellTickets(userId: string, payload: any) {
       // account that already claimed the same number; never let that fail
       // the charge over a best-effort contact-info write.
       const normalizedPhone = normalizeTanzaniaPhone(String(payload.phoneNumber));
+      buyerPhone = normalizedPhone;
       await prisma.user.update({ where: { id: userId }, data: { phone: normalizedPhone } }).catch((err) => {
         if (err?.code !== "P2002") throw err;
       });
@@ -920,6 +983,7 @@ export async function handleSellTickets(userId: string, payload: any) {
             waiverText: event.waiverText ?? null,
             waiverAcceptedAt: payload.waiverAccepted ? new Date() : null,
             paymentMethod: "AIRPAY_ONLINE",
+            buyerPhone,
             providerReference: charge.reference || null,
             providerMessage: charge.message ?? null,
             userId,
@@ -972,7 +1036,10 @@ export async function handleSellTickets(userId: string, payload: any) {
     const ticketsData: any[] = [];
 
     for (const item of items) {
-      const tt = await tx.ticketType.findUnique({ where: { id: item.ticketTypeId }, include: { pricingTiers: true } });
+      const tt = await tx.ticketType.findUnique({
+        where: { id: item.ticketTypeId },
+        include: { pricingTiers: true, staffPassTicketType: true },
+      });
       if (!tt) continue;
 
       if (tt.quantitySold + item.quantity > tt.quantityTotal) {
@@ -1014,6 +1081,40 @@ export async function handleSellTickets(userId: string, payload: any) {
           // set yet (the organiser may paste it in later).
           whatsappGroupOptedIn: event.whatsappGroupEnabled,
         });
+      }
+
+      // Session 41 — bundled exhibitor-staff-pass fan-out. Each booked space
+      // auto-issues staffPassesPerSpace zero-price Tickets against its
+      // auto-managed companion TicketType (see TicketType.kind's schema
+      // comment for why these are real Tickets, not Credential rows: they
+      // need their own scannable code and checkedIn state, which only
+      // Ticket provides). Reuses every piece of state the space's own block
+      // above already set up (oversold/ticketTypeUpdates/orderItemsData/
+      // ticketsData, generateTicketCode) — no new transaction, no new
+      // concurrency handling.
+      if (tt.kind === "EXHIBITOR_SPACE" && tt.staffPassesPerSpace > 0 && tt.staffPassTicketType) {
+        const passTt = tt.staffPassTicketType;
+        const passQty = tt.staffPassesPerSpace * item.quantity;
+
+        if (passTt.quantitySold + passQty > passTt.quantityTotal) {
+          oversold = true;
+        }
+
+        const updatedPassTt = await tx.ticketType.update({
+          where: { id: passTt.id },
+          data: { quantitySold: { increment: passQty } },
+        });
+        ticketTypeUpdates.push({ id: updatedPassTt.id, quantitySold: updatedPassTt.quantitySold });
+
+        orderItemsData.push({ ticketTypeId: passTt.id, quantity: passQty, unitPriceCents: 0 });
+        for (let i = 0; i < passQty; i++) {
+          ticketsData.push({
+            code: generateTicketCode(),
+            eventId: event.id,
+            ticketTypeId: passTt.id,
+            whatsappGroupOptedIn: event.whatsappGroupEnabled,
+          });
+        }
       }
     }
 
@@ -1148,6 +1249,7 @@ export async function handleSellTickets(userId: string, payload: any) {
         discountTicketTypeName: appliedDiscount?.ticketTypeName ?? null,
         discountCents,
         paymentMethod: payload.paymentMethod ?? null,
+        buyerPhone,
         providerReference: charge?.reference ?? null,
         providerMessage: charge?.message ?? null,
         userId,
@@ -1221,21 +1323,49 @@ export async function handleSellTickets(userId: string, payload: any) {
       : "";
     const totalFormatted = formatCents(order.totalCents, event.currency);
     const ticketCodes = order.tickets.map((t) => t.code);
-    await sendNotification({
-      type: "ORDER_CONFIRMATION",
-      channel: "EMAIL",
-      recipient: buyer.email,
-      subject: `Your tickets for ${event.title}`,
-      body: `Hi ${buyer.name}, your order for ${event.title} is confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.${discountLine}${waiverLine}`,
-      html: await buildOrderConfirmationHtml({
-        buyerName: buyer.name,
-        eventTitle: event.title,
-        totalFormatted,
-        ticketCodes,
-        extraLines: [discountLine, waiverLine].map((l) => l.trim()).filter(Boolean),
-      }),
-      organizationId: event.organizationId,
-    });
+    // Session 41 — guaranteed unambiguous by the mixed-cart rejection above:
+    // an order is either entirely EXHIBITOR_SPACE+its staff-pass companions,
+    // or entirely GENERAL, never both.
+    if (hasExhibitorSpaceItem) {
+      const spaces = order.items
+        .filter((i: any) => i.ticketType.kind === "EXHIBITOR_SPACE")
+        .map((i: any) => ({ zone: i.ticketType.exhibitorZone ?? null, label: i.ticketType.name, quantity: i.quantity }));
+      const staffPassCodes = order.tickets
+        .filter((t: any) => t.ticketType.kind === "EXHIBITOR_STAFF_PASS")
+        .map((t: any) => t.code);
+      await sendNotification({
+        type: "EXHIBITOR_BOOKING_CONFIRMATION",
+        channel: "EMAIL",
+        recipient: buyer.email,
+        subject: `Your exhibitor booking for ${event.title}`,
+        body: `Hi ${buyer.name}, your exhibitor space booking for ${event.title} is confirmed. Total: ${totalFormatted}.${discountLine}${waiverLine}`,
+        html: await buildExhibitorBookingConfirmationHtml({
+          buyerName: buyer.name,
+          eventTitle: event.title,
+          totalFormatted,
+          spaces,
+          staffPassCodes,
+        }),
+        organizationId: event.organizationId,
+      });
+    } else {
+      await sendNotification({
+        type: "ORDER_CONFIRMATION",
+        channel: "EMAIL",
+        recipient: buyer.email,
+        subject: `Your tickets for ${event.title}`,
+        body: `Hi ${buyer.name}, your order for ${event.title} is confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.${discountLine}${waiverLine}`,
+        html: await buildOrderConfirmationHtml({
+          buyerName: buyer.name,
+          eventTitle: event.title,
+          totalFormatted,
+          ticketCodes,
+          extraLines: [discountLine, waiverLine].map((l) => l.trim()).filter(Boolean),
+          viewLiveTicketUrl: event.rotatingQrEnabled ? `${process.env.NEXTAUTH_URL ?? ""}/orders/${order.id}` : undefined,
+        }),
+        organizationId: event.organizationId,
+      });
+    }
     if (buyer.phone) {
       const codePart = ticketCodes.length === 1 ? `Code: ${ticketCodes[0]}` : `${ticketCodes.length} tickets confirmed`;
       const orderLink = `${process.env.NEXTAUTH_URL ?? ""}/orders/${order.id}`;
@@ -1272,7 +1402,7 @@ export async function handleSellTickets(userId: string, payload: any) {
 }
 
 const ticketInclude = {
-  event: { select: { id: true, organizationId: true } },
+  event: { select: { id: true, organizationId: true, rotatingQrEnabled: true } },
   order: { select: { id: true, status: true } },
   // Session 14 — lets shapeTicket surface isFastTrack on the CHECK_IN
   // response, same field the client already has locally via shapeOrder's
@@ -1297,7 +1427,10 @@ export function shapeTicket(t: any) {
 }
 
 export async function handleCheckIn(userId: string, organizationId: string, payload: any) {
-  const code = String(payload.ticketCode);
+  // The in-app rotating QR (TicketQr.tsx) encodes "<code>:<proof>"; manual
+  // entry and the emailed/PDF QR are always a bare code with no colon, so
+  // this is a no-op for every scan path that existed before rotation did.
+  const { code, proof } = parseScannedTicketCode(String(payload.ticketCode));
   const ticket = await prisma.ticket.findUnique({ where: { code }, include: ticketInclude });
   if (!ticket) {
     return { ok: false, retry: true, reason: "TICKET_NOT_FOUND" };
@@ -1326,7 +1459,33 @@ export async function handleCheckIn(userId: string, organizationId: string, payl
     return { ok: false, reason: "ORDER_REVERSED" };
   }
   if (ticket.checkedIn) {
+    // The strongest live signal of a shared/screenshotted ticket — logged
+    // regardless of whether this particular scan carried a rotating proof,
+    // so it also catches a reused static code. Never allowed to turn a
+    // legitimate re-entry attempt into an error: a logging failure here
+    // must not block the (already informative) alreadyCheckedIn response.
+    const scanner = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true } });
+    await prisma.ticketScanAttempt
+      .create({
+        data: {
+          ticketId: ticket.id,
+          eventId: ticket.event.id,
+          scannedByUserId: userId,
+          scannedByName: scanner?.name ?? scanner?.email ?? "Unknown",
+          deviceId: payload.deviceId ? String(payload.deviceId) : null,
+        },
+      })
+      .catch((err) => console.error("[handleCheckIn] failed to log duplicate scan attempt", err));
     return { ok: true, ticket: shapeTicket(ticket), alreadyCheckedIn: true };
+  }
+  // Only evaluated when the event has opted into rotation AND this scan
+  // actually carried a proof — a non-rotating event's tickets never produce
+  // one, so this can't spuriously reject anything for them.
+  if (ticket.event.rotatingQrEnabled && proof) {
+    const valid = await verifyRotatingProof(await deriveTicketSecret(ticket.id), proof);
+    if (!valid) {
+      return { ok: false, reason: "STALE_QR" };
+    }
   }
   const updated = await prisma.ticket.update({
     where: { id: ticket.id },
@@ -1386,7 +1545,10 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
   if (payload.transferEnabled !== undefined) data.transferEnabled = Boolean(payload.transferEnabled);
   if (payload.eventType !== undefined) data.eventType = String(payload.eventType);
   if (payload.vendorApplicationsOpen !== undefined) data.vendorApplicationsOpen = Boolean(payload.vendorApplicationsOpen);
+  if (payload.exhibitorBookingEnabled !== undefined) data.exhibitorBookingEnabled = Boolean(payload.exhibitorBookingEnabled);
+  if (payload.exhibitorBookingCutoffHours !== undefined) data.exhibitorBookingCutoffHours = Number(payload.exhibitorBookingCutoffHours);
   if (payload.waitlistEnabled !== undefined) data.waitlistEnabled = Boolean(payload.waitlistEnabled);
+  if (payload.rotatingQrEnabled !== undefined) data.rotatingQrEnabled = Boolean(payload.rotatingQrEnabled);
   if (payload.vendorStallFeeCents !== undefined) data.vendorStallFeeCents = Number(payload.vendorStallFeeCents);
   if (payload.waiverText !== undefined) {
     data.waiverText = payload.waiverText === null || payload.waiverText === "" ? null : String(payload.waiverText);
@@ -1436,6 +1598,45 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
     }
   }
 
+  // Session 41 — keeps an EXHIBITOR_SPACE row's auto-managed
+  // EXHIBITOR_STAFF_PASS companion (see TicketType.kind's schema comment)
+  // in sync with it: upserted by parentSpaceTicketTypeId (never by
+  // id/clientId — the client never names this row), quantityTotal always
+  // recomputed as spaceQuantityTotal * staffPassesPerSpace. Returns the same
+  // QUANTITY_BELOW_SOLD shape the space's own quantityTotal check above
+  // uses, for the same reason: shrinking capacity below what's already been
+  // issued would silently invalidate already-sold staff passes.
+  async function upsertStaffPassCompanion(
+    space: { id: string; name: string; exhibitorZone: string | null; eventId: string },
+    staffPassesPerSpace: number,
+    spaceQuantityTotal: number
+  ): Promise<{ ok: true } | { ok: false; reason: "QUANTITY_BELOW_SOLD" }> {
+    const targetQuantityTotal = staffPassesPerSpace * spaceQuantityTotal;
+    const existing = await prisma.ticketType.findUnique({ where: { parentSpaceTicketTypeId: space.id } });
+    if (existing) {
+      if (targetQuantityTotal < existing.quantitySold) {
+        return { ok: false, reason: "QUANTITY_BELOW_SOLD" };
+      }
+      await prisma.ticketType.update({
+        where: { id: existing.id },
+        data: { name: `${space.name} — Staff Pass`, exhibitorZone: space.exhibitorZone, quantityTotal: targetQuantityTotal },
+      });
+    } else if (targetQuantityTotal > 0) {
+      await prisma.ticketType.create({
+        data: {
+          eventId: space.eventId,
+          name: `${space.name} — Staff Pass`,
+          priceCents: 0,
+          quantityTotal: targetQuantityTotal,
+          kind: "EXHIBITOR_STAFF_PASS",
+          exhibitorZone: space.exhibitorZone,
+          parentSpaceTicketTypeId: space.id,
+        },
+      });
+    }
+    return { ok: true };
+  }
+
   if (Array.isArray(payload.ticketTypes)) {
     for (const tt of payload.ticketTypes as any[]) {
       const pricingStrategy = String(tt.pricingStrategy ?? "FIXED");
@@ -1455,6 +1656,9 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
           return { ok: false, reason: "QUANTITY_BELOW_SOLD" };
         }
         const newQuantityTotal = Number(tt.quantityTotal);
+        const kind = tt.kind === "EXHIBITOR_SPACE" ? "EXHIBITOR_SPACE" : "GENERAL";
+        const exhibitorZone = tt.exhibitorZone != null ? String(tt.exhibitorZone) : null;
+        const staffPassesPerSpace = Number(tt.staffPassesPerSpace ?? 0);
         await prisma.ticketType.update({
           where: { id: tt.id },
           data: {
@@ -1465,10 +1669,22 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
             isFastTrack: Boolean(tt.isFastTrack ?? false),
             pricingStrategy,
             physicalCapacity: tt.physicalCapacity != null ? Number(tt.physicalCapacity) : null,
+            kind,
+            exhibitorZone,
+            dimensionsLabel: tt.dimensionsLabel != null ? String(tt.dimensionsLabel) : null,
+            staffPassesPerSpace,
           },
         });
         if (Array.isArray(tt.pricingTiers)) {
           await upsertPricingTiers(tt.id, tt.pricingTiers);
+        }
+        if (kind === "EXHIBITOR_SPACE") {
+          const companionResult = await upsertStaffPassCompanion(
+            { id: tt.id, name: String(tt.name), exhibitorZone, eventId: event.id },
+            staffPassesPerSpace,
+            newQuantityTotal
+          );
+          if (!companionResult.ok) return companionResult;
         }
         // Session 26 — organiser raised capacity on a ticket type that may
         // have a waitlist (e.g. after this same save also flips
@@ -1485,6 +1701,10 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
       } else {
         const existingByClientId = await prisma.ticketType.findUnique({ where: { clientId: String(tt.clientId) } });
         if (!existingByClientId) {
+          const kind = tt.kind === "EXHIBITOR_SPACE" ? "EXHIBITOR_SPACE" : "GENERAL";
+          const exhibitorZone = tt.exhibitorZone != null ? String(tt.exhibitorZone) : null;
+          const staffPassesPerSpace = Number(tt.staffPassesPerSpace ?? 0);
+          const quantityTotal = Number(tt.quantityTotal);
           const createdTt = await prisma.ticketType.create({
             data: {
               clientId: String(tt.clientId),
@@ -1492,14 +1712,28 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
               name: String(tt.name),
               description: String(tt.description ?? ""),
               priceCents: Number(tt.priceCents),
-              quantityTotal: Number(tt.quantityTotal),
+              quantityTotal,
               isFastTrack: Boolean(tt.isFastTrack ?? false),
               pricingStrategy,
               physicalCapacity: tt.physicalCapacity != null ? Number(tt.physicalCapacity) : null,
+              kind,
+              exhibitorZone,
+              dimensionsLabel: tt.dimensionsLabel != null ? String(tt.dimensionsLabel) : null,
+              staffPassesPerSpace,
             },
           });
           if (Array.isArray(tt.pricingTiers)) {
             await upsertPricingTiers(createdTt.id, tt.pricingTiers);
+          }
+          if (kind === "EXHIBITOR_SPACE") {
+            // A freshly-created space type can never already have sales
+            // against it, so the companion's own create path (not the
+            // QUANTITY_BELOW_SOLD-checked update path) always applies here.
+            await upsertStaffPassCompanion(
+              { id: createdTt.id, name: String(tt.name), exhibitorZone, eventId: event.id },
+              staffPassesPerSpace,
+              quantityTotal
+            );
           }
           ticketTypeIdByClientId.set(String(tt.clientId), createdTt.id);
         } else {
@@ -1842,20 +2076,47 @@ export async function handleCheckOrderPaymentStatus(payload: any) {
       if (buyer) {
         const totalFormatted = formatCents(fresh.totalCents, fresh.currency);
         const ticketCodes = fresh.tickets.map((t) => t.code);
-        await sendNotification({
-          type: "ORDER_CONFIRMATION",
-          channel: "EMAIL",
-          recipient: buyer.email,
-          subject: `Your tickets for ${fresh.event.title}`,
-          body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.`,
-          html: await buildOrderConfirmationHtml({
-            buyerName: buyer.name,
-            eventTitle: fresh.event.title,
-            totalFormatted,
-            ticketCodes,
-          }),
-          organizationId: fresh.event.organizationId,
-        });
+        // Session 41 — see the identical branch in handleSellTickets.
+        const isExhibitorBooking = fresh.items.some((i: any) => i.ticketType.kind === "EXHIBITOR_SPACE");
+        if (isExhibitorBooking) {
+          const spaces = fresh.items
+            .filter((i: any) => i.ticketType.kind === "EXHIBITOR_SPACE")
+            .map((i: any) => ({ zone: i.ticketType.exhibitorZone ?? null, label: i.ticketType.name, quantity: i.quantity }));
+          const staffPassCodes = fresh.tickets
+            .filter((t: any) => t.ticketType.kind === "EXHIBITOR_STAFF_PASS")
+            .map((t: any) => t.code);
+          await sendNotification({
+            type: "EXHIBITOR_BOOKING_CONFIRMATION",
+            channel: "EMAIL",
+            recipient: buyer.email,
+            subject: `Your exhibitor booking for ${fresh.event.title}`,
+            body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}.`,
+            html: await buildExhibitorBookingConfirmationHtml({
+              buyerName: buyer.name,
+              eventTitle: fresh.event.title,
+              totalFormatted,
+              spaces,
+              staffPassCodes,
+            }),
+            organizationId: fresh.event.organizationId,
+          });
+        } else {
+          await sendNotification({
+            type: "ORDER_CONFIRMATION",
+            channel: "EMAIL",
+            recipient: buyer.email,
+            subject: `Your tickets for ${fresh.event.title}`,
+            body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.`,
+            html: await buildOrderConfirmationHtml({
+              buyerName: buyer.name,
+              eventTitle: fresh.event.title,
+              totalFormatted,
+              ticketCodes,
+              viewLiveTicketUrl: fresh.event.rotatingQrEnabled ? `${process.env.NEXTAUTH_URL ?? ""}/orders/${fresh.id}` : undefined,
+            }),
+            organizationId: fresh.event.organizationId,
+          });
+        }
         if (buyer.phone) {
           const codePart = ticketCodes.length === 1 ? `Code: ${ticketCodes[0]}` : `${ticketCodes.length} tickets confirmed`;
           const orderLink = `${process.env.NEXTAUTH_URL ?? ""}/orders/${fresh.id}`;
@@ -2033,6 +2294,7 @@ export async function handleMarkOrderPaid(userId: string, organizationId: string
           eventTitle: fresh.event.title,
           totalFormatted,
           ticketCodes,
+          viewLiveTicketUrl: fresh.event.rotatingQrEnabled ? `${process.env.NEXTAUTH_URL ?? ""}/orders/${fresh.id}` : undefined,
         }),
       });
       if (buyer.phone) {

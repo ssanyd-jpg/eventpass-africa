@@ -12,6 +12,7 @@ import dynamic from "next/dynamic";
 const BottomNav = dynamic(() => import("./BottomNav"), { ssr: false });
 const InstallPrompt = dynamic(() => import("./InstallPrompt"), { ssr: false });
 const KeyboardAwareScroll = dynamic(() => import("./KeyboardAwareScroll"), { ssr: false });
+const ChatWidget = dynamic(() => import("./ChatWidget"), { ssr: false });
 
 export default function ClientChrome() {
   return (
@@ -19,6 +20,7 @@ export default function ClientChrome() {
       <BottomNav />
       <InstallPrompt />
       <KeyboardAwareScroll />
+      <ChatWidget />
     </>
   );
 }

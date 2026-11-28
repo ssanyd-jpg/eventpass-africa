@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatDateTime } from "@/lib/format";
 import { listSupportTicketsForOrg } from "@/lib/support-handlers";
 
@@ -9,16 +10,20 @@ const STATUS_STYLE: Record<string, string> = {
   RESOLVED: "border-ok/40 bg-ok/10 text-ok",
 };
 
-export default async function SupportTicketsPage({
-  searchParams,
-}: {
-  searchParams: { status?: string };
-}) {
+export default async function SupportTicketsPage(
+  props: {
+    searchParams: Promise<{ status?: string }>;
+  }
+) {
+  const searchParams = await props.searchParams;
   const session = await auth();
   if (!session?.user?.id) {
     redirect("/login?callbackUrl=/dashboard/support");
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "support"))) {
     redirect("/dashboard");
   }
 

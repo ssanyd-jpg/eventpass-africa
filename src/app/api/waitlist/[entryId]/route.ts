@@ -5,7 +5,8 @@ import { getWaitlistEntry, leaveWaitlist, WAITLIST_NOTIFICATION_WINDOW_HOURS } f
 // route: a guest entry has no account to authenticate, so the entryId
 // itself (a cuid, unguessable) is the access token, same shape as an order
 // confirmation link.
-export async function GET(_request: Request, { params }: { params: { entryId: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ entryId: string }> }) {
+  const params = await props.params;
   const entry = await getWaitlistEntry(params.entryId);
   if (!entry) {
     return NextResponse.json({ ok: false, reason: "NOT_FOUND" }, { status: 404 });
@@ -31,7 +32,8 @@ export async function GET(_request: Request, { params }: { params: { entryId: st
   });
 }
 
-export async function DELETE(_request: Request, { params }: { params: { entryId: string } }) {
+export async function DELETE(_request: Request, props: { params: Promise<{ entryId: string }> }) {
+  const params = await props.params;
   const entry = await leaveWaitlist(params.entryId);
   if (!entry) {
     return NextResponse.json({ ok: false, reason: "NOT_FOUND" }, { status: 404 });

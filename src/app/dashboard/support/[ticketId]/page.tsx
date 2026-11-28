@@ -1,18 +1,23 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatDateTime } from "@/lib/format";
 import { getSupportTicketDetailForOrg } from "@/lib/support-handlers";
 import { replyAsOrganizer, markResolved } from "../actions";
 import ReplyForm from "./ReplyForm";
 import CategorizeButton from "./CategorizeButton";
 
-export default async function OrgSupportTicketDetailPage({ params }: { params: { ticketId: string } }) {
+export default async function OrgSupportTicketDetailPage(props: { params: Promise<{ ticketId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/dashboard/support/${params.ticketId}`);
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "support"))) {
     redirect("/dashboard");
   }
 

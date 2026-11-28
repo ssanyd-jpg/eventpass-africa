@@ -1,16 +1,21 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { getSeasonPassDetail } from "@/lib/season-pass";
 import { buildCsvDocument, type CsvSection } from "@/lib/csv";
 
 // CSV export of one season pass's holders — same shape as the loyalty
 // redemptions export route.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "seasonPasses"))) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
   }
 

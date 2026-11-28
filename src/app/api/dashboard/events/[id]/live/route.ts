@@ -7,6 +7,7 @@ import { getLiveActivityFeed } from "@/lib/live-activity";
 import { runDensityMonitoring } from "@/lib/crowd-density";
 import { getVolunteerCounts } from "@/lib/volunteers";
 import { logIfSlow } from "@/lib/perf-log";
+import { getVelocityFlags } from "@/lib/purchase-velocity";
 
 // Polled by the live-event dashboard page every 30s — deliberately a plain
 // GET an authenticated client can re-fetch on an interval, not a one-shot
@@ -14,7 +15,8 @@ import { logIfSlow } from "@/lib/perf-log";
 // numbers change during the event rather than a static snapshot. Timed
 // end-to-end (Session 22) since a 30s poll that itself takes seconds
 // defeats the point of "live".
-export async function GET(request: Request, { params }: { params: { id: string } }) {
+export async function GET(request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const startedAt = Date.now();
   const session = await auth();
   if (!session?.user?.id) {
@@ -63,6 +65,17 @@ export async function GET(request: Request, { params }: { params: { id: string }
   // polling mechanism needed" reuse of this route's existing 30s interval.
   const volunteers = await getVolunteerCounts(params.id);
 
+  // Anti-fraud visibility, same "no new polling mechanism needed" reuse —
+  // duplicateScans is the raw recent list (same convention as `activity`
+  // above), not pre-aggregated, so the dashboard can group/sort as it likes.
+  const duplicateScans = await prisma.ticketScanAttempt.findMany({
+    where: { eventId: params.id },
+    orderBy: { createdAt: "desc" },
+    take: 50,
+    include: { ticket: { select: { code: true } } },
+  });
+  const velocityFlags = await getVelocityFlags(params.id);
+
   logIfSlow(`GET /api/dashboard/events/${params.id}/live`, startedAt);
 
   return NextResponse.json({
@@ -92,5 +105,12 @@ export async function GET(request: Request, { params }: { params: { id: string }
       message: a.message,
     })),
     volunteers,
+    duplicateScans: duplicateScans.map((s) => ({
+      id: s.id,
+      ticketCode: s.ticket.code,
+      scannedByName: s.scannedByName,
+      createdAt: s.createdAt.toISOString(),
+    })),
+    velocityFlags,
   });
 }

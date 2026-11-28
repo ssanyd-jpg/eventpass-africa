@@ -24,6 +24,7 @@
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+airpay-debug-output.txt
 
 # local env files
 .env*.local

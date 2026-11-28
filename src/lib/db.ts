@@ -27,6 +27,13 @@ export interface LocalTicketType {
   // Session 29 — see TicketType.physicalCapacity's schema comment. null =
   // no crowd-density monitoring for this ticket type.
   physicalCapacity: number | null;
+  // Session 41 — see TicketType.kind's schema comment. Optional because rows
+  // cached before this field existed don't have it; absent means "GENERAL",
+  // same convention as transferEnabled/rotatingQrEnabled above.
+  kind?: "GENERAL" | "EXHIBITOR_SPACE";
+  exhibitorZone?: string | null;
+  dimensionsLabel?: string | null;
+  staffPassesPerSpace?: number;
 }
 
 export interface LocalEventVendorSummary {
@@ -81,6 +88,15 @@ export interface LocalEvent {
   // Session 26 — organiser opt-in for the sold-out waitlist. Drives whether
   // EventDetailClient shows "Join waitlist" instead of "Sold out".
   waitlistEnabled: boolean;
+  // Organiser opt-in — in-app ticket QR shows a rotating freshness proof
+  // when on (see TicketQr.tsx, src/lib/ticket-rotation.ts). Optional
+  // because rows cached before this field existed don't have it; absent
+  // means off, same convention as transferEnabled above.
+  rotatingQrEnabled?: boolean;
+  // Session 41 — see Event.exhibitorBookingEnabled's schema comment.
+  // Optional/absent-means-off, same convention as transferEnabled above.
+  exhibitorBookingEnabled?: boolean;
+  exhibitorBookingCutoffHours?: number;
   organizationId: string;
   organizerName: string;
   // Session 39 — Case A branding override (see Organization.displayName's
@@ -106,6 +122,10 @@ export interface LocalOrderItem {
   ticketTypeName: string;
   quantity: number;
   unitPriceCents: number;
+  // Session 41 — see TicketType.kind's schema comment. Optional because
+  // orders cached before this field existed don't have it; absent means
+  // "GENERAL", same convention as other post-hoc-added fields in this file.
+  ticketTypeKind?: "GENERAL" | "EXHIBITOR_SPACE" | "EXHIBITOR_STAFF_PASS";
 }
 
 export interface LocalTicket {
@@ -132,6 +152,12 @@ export interface LocalTicket {
   // offline. Optional only for backward compatibility with any ticket
   // already in a device's local cache from before this field existed.
   isFastTrack?: boolean;
+  // HMAC(TICKET_QR_ROTATION_SECRET, ticket.id) — lets this device compute
+  // (buyer) or verify (gate-scanning device) the rotating QR freshness
+  // proof fully offline, without ever holding the master secret itself.
+  // See src/lib/ticket-rotation.ts. null when rotation isn't configured on
+  // this deployment; optional for cache rows from before this field existed.
+  ticketSecret?: string | null;
 }
 
 export type OrderSyncStatus = "synced" | "pending" | "conflict";

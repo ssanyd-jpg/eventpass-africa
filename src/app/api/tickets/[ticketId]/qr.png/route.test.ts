@@ -4,7 +4,7 @@ import { GET } from "./route";
 describe("GET /api/tickets/[code]/qr.png", () => {
   it("returns a PNG image for a valid ticket code", async () => {
     const res = await GET(new Request("http://localhost/api/tickets/FREE-00001/qr.png"), {
-      params: { ticketId: "FREE-00001" },
+      params: Promise.resolve({ ticketId: "FREE-00001" }),
     });
 
     expect(res.status).toBe(200);
@@ -18,7 +18,7 @@ describe("GET /api/tickets/[code]/qr.png", () => {
 
   it("requires no authentication — the code itself is the credential", async () => {
     const res = await GET(new Request("http://localhost/api/tickets/ANOTHER-CODE/qr.png"), {
-      params: { ticketId: "ANOTHER-CODE" },
+      params: Promise.resolve({ ticketId: "ANOTHER-CODE" }),
     });
 
     expect(res.status).toBe(200);

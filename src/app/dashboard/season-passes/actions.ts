@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { auth } from "@/auth";
 import { logAudit } from "@/lib/audit";
+import { requireOrgFeature } from "@/lib/org-features";
 import {
   createSeasonPass,
   publishSeasonPass,
@@ -19,6 +20,7 @@ async function requireViewer() {
   if (!session?.user?.id || session.user.organizationRole === "GATE_CREW") {
     throw new Error("Forbidden");
   }
+  await requireOrgFeature(session.user.organizationId, "seasonPasses");
   return session;
 }
 

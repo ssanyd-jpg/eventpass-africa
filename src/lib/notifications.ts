@@ -97,7 +97,11 @@ export type NotificationType =
   | "POOL_SOLD_OUT_REFUNDED"
   // Inline phone-OTP checkout signup, see src/lib/phone-otp.ts — the SMS
   // carrying the 6-digit code itself.
-  | "PHONE_VERIFICATION_CODE";
+  | "PHONE_VERIFICATION_CODE"
+  // Session 41 — self-service exhibitor/vendor-space booking confirmation,
+  // the EXHIBITOR_SPACE counterpart to ORDER_CONFIRMATION (see
+  // handleSellTickets and TicketType.kind's schema comment).
+  | "EXHIBITOR_BOOKING_CONFIRMATION";
 
 export type NotificationChannel = "EMAIL" | "SMS" | "WHATSAPP";
 

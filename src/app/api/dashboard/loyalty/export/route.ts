@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { listRedemptionsForExport } from "@/lib/loyalty-rewards";
 import { buildCsvDocument, type CsvSection } from "@/lib/csv";
 
@@ -11,6 +12,9 @@ export async function GET() {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "loyalty"))) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
   }
 

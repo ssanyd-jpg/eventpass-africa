@@ -3,6 +3,7 @@
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { logAudit } from "@/lib/audit";
+import { requireOrgFeature } from "@/lib/org-features";
 
 // OWNER or STAFF, not GATE_CREW — same rule as the waitlist actions.
 async function requireViewer() {
@@ -10,6 +11,7 @@ async function requireViewer() {
   if (!session?.user?.id || session.user.organizationRole === "GATE_CREW") {
     throw new Error("Forbidden");
   }
+  await requireOrgFeature(session.user.organizationId, "resale");
   return session;
 }
 

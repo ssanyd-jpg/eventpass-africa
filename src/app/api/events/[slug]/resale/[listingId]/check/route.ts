@@ -4,7 +4,11 @@ import { checkResalePurchase } from "@/lib/resale";
 
 // Polled by the buyer's browser after a PENDING mobile-money charge — AirPay
 // has no webhook, only Order Verification (see payments/airpay.ts).
-export async function POST(_request: Request, { params }: { params: { slug: string; listingId: string } }) {
+export async function POST(
+  _request: Request,
+  props: { params: Promise<{ slug: string; listingId: string }> }
+) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in required." }, { status: 401 });

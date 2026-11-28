@@ -16,7 +16,8 @@ import { isSeasonPassHolderByCredential } from "@/lib/season-pass";
 // wristband is unaffected either way.
 const bodySchema = z.object({ nfcUid: z.string().min(1) });
 
-export async function POST(request: Request, { params }: { params: { eventId: string } }) {
+export async function POST(request: Request, props: { params: Promise<{ eventId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

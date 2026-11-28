@@ -6,7 +6,8 @@ import { buildMarathonResultsPdf } from "@/lib/marathon-results-pdf";
 
 // Official results PDF — OWNER/STAFF only (not GATE_CREW), same auth shape
 // as the CSV export route at ../timing/export/route.ts.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

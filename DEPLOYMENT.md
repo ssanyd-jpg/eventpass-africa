@@ -129,6 +129,7 @@ data are on the line.
    | `AT_USSD_SECRET` | No | Enables the USSD endpoint (`/api/ussd`) for feature-phone attendees — without it every request is rejected. See §8 |
    | `CRON_SECRET` | No | Required to enable the 24h event-reminder Vercel Cron job — see §6 |
    | `AIRPAY_MERCHANT_ID` / `AIRPAY_CLIENT_ID` / `AIRPAY_CLIENT_SECRET` / `AIRPAY_USERNAME` / `AIRPAY_PASSWORD` / `AIRPAY_SECRET` / `AIRPAY_MERCHANT_DOMAIN` | No | Enables real mobile money charging via Airpay Tanzania — see §5 |
+   | `TICKET_QR_ROTATION_SECRET` | No | Enables the rotating in-app ticket QR, per-event opt-in via `Event.rotatingQrEnabled` — see `src/lib/ticket-rotation.ts`. Without it, every ticket QR is the plain static code, unchanged from before this feature existed |
 
 3. Deploy. `npm run build` runs the same way it does locally.
 
@@ -541,6 +542,34 @@ custom `CredentialsSignin` error `code`) — distinct from the generic
 "Invalid email or password." shown for an actually-wrong password, so a
 legitimate user isn't left guessing why a correct password suddenly stops
 working.
+
+## Next.js version
+
+Upgraded from 14.2.35 to **15.5.28** (not the 16.x `latest` tag) — Vercel
+backports security fixes to the 15.x line under a `backport` dist-tag, and
+15.5.28 already patches every CVE `npm audit` flagged, including three
+criticals (Windows RCE, AVIF RCE, SVG RCE), without the added breaking-change
+surface of a second major version jump. Check `npm view next dist-tags
+--json` for the current `backport` version before upgrading again.
+
+Migration notes for next time this needs revisiting:
+
+- `params`/`searchParams` (and `cookies()`/`headers()`) are now
+  Promise-based in Route Handlers and page/layout components — use
+  `npx @next/codemod@latest next-async-request-api .` rather than migrating
+  by hand; it covers nearly everything, but re-run `tsc --noEmit` afterward
+  and check test files that call route handlers directly (the codemod
+  doesn't update their call sites).
+- The original `next-pwa` package is unmaintained; this project runs
+  **`@ducanh2912/next-pwa`**, a maintained drop-in fork — see
+  `next.config.mjs`'s `withPWAInit` block. Its config shape differs from the
+  original: `skipWaiting` and `runtimeCaching` live under a nested
+  `workboxOptions` object, while `dest`/`register`/`disable`/
+  `cacheOnFrontEndNav` stay top-level. Confirm this against the installed
+  package's own `.d.ts` before changing it — the docs are ambiguous on this
+  point.
+- `next build`'s lint step enforces `@next/next/no-html-link-for-pages` —
+  any literal `<a href="/some-real-page">` fails the build; use `next/link`.
 
 ## Post-deploy checklist
 

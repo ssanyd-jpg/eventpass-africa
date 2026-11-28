@@ -2,6 +2,7 @@
 
 import { auth } from "@/auth";
 import { logAudit } from "@/lib/audit";
+import { requireOrgFeature } from "@/lib/org-features";
 import { resolveBroadcastAudience, sendBroadcast } from "@/lib/crm-handlers";
 
 // OWNER-only — consequential, spam-risk action, matches settlements/run,
@@ -11,6 +12,7 @@ async function requireOwner() {
   if (!session?.user?.id || session.user.organizationRole !== "OWNER") {
     throw new Error("Forbidden");
   }
+  await requireOrgFeature(session.user.organizationId, "customerCrm");
   return session;
 }
 

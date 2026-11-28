@@ -5,7 +5,8 @@ import { buildVolunteerCsv } from "@/lib/volunteers";
 
 // CSV export of the volunteer roster — same shape as the timing/
 // reconciliation export routes (text/csv attachment).
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents } from "@/lib/format";
 import {
   trendWindowStart,
@@ -34,6 +35,9 @@ export async function GET() {
   // settlements/run or organization/invite — those gate money-moving
   // actions, not read access to data STAFF already sees.
   if (session.user.organizationRole === "GATE_CREW") {
+    return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "analytics"))) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
   }
 

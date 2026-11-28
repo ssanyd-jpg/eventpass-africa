@@ -18,6 +18,7 @@ import { useHighContrast } from "@/lib/use-high-contrast";
 import { HIGH_CONTRAST_VARS } from "@/lib/scan-high-contrast";
 import { resolveCodeFromUid, isUidSuperseded } from "@/lib/credentials";
 import { resolveGateSignal } from "@/lib/ticket-types";
+import { parseScannedTicketCode, verifyRotatingProof } from "@/lib/ticket-rotation";
 
 // Full-screen takeover for every result except "vip" (which keeps its own
 // established gold screen) — maps this page's many result kinds down to
@@ -45,7 +46,8 @@ type ScanResult = {
     | "paymentFailed"
     | "notProvisioned"
     | "wristbandReplaced"
-    | "seasonPass";
+    | "seasonPass"
+    | "staleQr";
   message: string;
   ticketTypeName?: string;
   boothNumber?: string | null;
@@ -151,7 +153,11 @@ export default function GateScannerPage() {
   vendorsRef.current = vendors;
 
   const checkIn = useCallback(async (rawCode: string) => {
-    const normalized = rawCode.trim().toUpperCase();
+    // Split BEFORE uppercasing — the rotating proof (when present) is
+    // lowercase hex exactly as the QR encoded it; only the ticket code
+    // itself is meant to be case-insensitive for manual/NFC entry.
+    const { code: rawTicketCode, proof } = parseScannedTicketCode(rawCode.trim());
+    const normalized = rawTicketCode.toUpperCase();
     const event = eventRef.current;
     if (!normalized || !event) return;
 
@@ -191,6 +197,19 @@ export default function GateScannerPage() {
       return;
     }
 
+    // Additive, local check — only ever runs when this scan actually
+    // carried a proof (the in-app rotating QR), so manual entry and the
+    // emailed/PDF QR are completely unaffected. Denies entry immediately,
+    // offline, on a stale/replayed code rather than optimistically granting
+    // it and only catching the reuse later when this op syncs.
+    if (event.rotatingQrEnabled && proof && match.ticketSecret) {
+      const fresh = await verifyRotatingProof(match.ticketSecret, proof);
+      if (!fresh) {
+        pushResult({ kind: "staleQr", message: t("scan.staleQr"), code: normalized });
+        return;
+      }
+    }
+
     const order = await db.orders.get(match.orderId);
     if (!order) return;
     const scannedAt = new Date().toISOString();
@@ -201,7 +220,11 @@ export default function GateScannerPage() {
 
     await queueOp("CHECK_IN", {
       clientId: newLocalId(),
-      ticketCode: normalized,
+      // The server independently re-verifies any proof (handleCheckIn in
+      // sync-handlers.ts) — sending it through, not just the bare code,
+      // means a tampered or buggy client can't skip that authoritative
+      // check just because the local one above already passed.
+      ticketCode: proof ? `${normalized}:${proof}` : normalized,
       eventId: event.id,
       scannedAt,
     });

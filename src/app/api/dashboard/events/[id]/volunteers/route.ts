@@ -6,7 +6,8 @@ import { listVolunteers } from "@/lib/volunteers";
 // Page data for /dashboard/events/[id]/volunteers. Same access rule as the
 // waitlist/forecast data routes: any org member except GATE_CREW, then the
 // event must belong to the caller's organisation.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

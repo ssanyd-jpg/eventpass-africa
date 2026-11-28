@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import Link from "next/link";
 
 // Route-segment error boundary — catches a render/data-fetch crash anywhere
 // under the app and swaps in this screen instead of Next's bare default
@@ -32,9 +33,9 @@ export default function ErrorBoundary({
         <button type="button" onClick={() => reset()} className="btn-primary">
           Try again
         </button>
-        <a href="/" className="btn-secondary">
+        <Link href="/" className="btn-secondary">
           Go home
-        </a>
+        </Link>
       </div>
     </div>
   );

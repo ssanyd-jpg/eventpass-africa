@@ -4,13 +4,15 @@ import { auth } from "@/auth";
 import { formatDateTime } from "@/lib/format";
 import { getTicketResaleState } from "@/lib/resale";
 import { getTicketGroupState } from "@/lib/whatsapp-group";
+import { isApplePassConfigured } from "@/lib/apple-pass";
 import ResaleControl from "./ResaleControl";
 import WhatsappGroupControl from "./WhatsappGroupControl";
 
 // Reads live listing state for the signed-in holder — never cacheable.
 export const dynamic = "force-dynamic";
 
-export default async function TicketDetailPage({ params }: { params: { ticketId: string } }) {
+export default async function TicketDetailPage(props: { params: Promise<{ ticketId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/account/tickets/${params.ticketId}`);
@@ -45,6 +47,12 @@ export default async function TicketDetailPage({ params }: { params: { ticketId:
           <span className="pill">Valid</span>
         )}
       </div>
+
+      {isApplePassConfigured() && (
+        <a href={`/api/tickets/${params.ticketId}/pass.pkpass`} className="btn-secondary mb-6 block text-center">
+          Add to Apple Wallet
+        </a>
+      )}
 
       {group?.groupEnabled && group.groupLink && (
         <>

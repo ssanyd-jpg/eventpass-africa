@@ -11,6 +11,7 @@ import type { HourPoint, VendorHourlyStats, LiveEventStats } from "@/lib/analyti
 import type { LiveActivityEntry } from "@/lib/live-activity";
 import type { ZoneDensityResult, DensityAlertType } from "@/lib/crowd-density";
 import type { VolunteerCounts } from "@/lib/volunteers";
+import type { VelocityFlag } from "@/lib/purchase-velocity";
 import { resolveDensityAlertAction } from "./actions";
 
 const POLL_INTERVAL_MS = 30000;
@@ -56,6 +57,13 @@ interface ResolvedDensityAlertEntry extends DensityAlertEntry {
   resolutionNote: string | null;
 }
 
+interface DuplicateScanEntry {
+  id: string;
+  ticketCode: string;
+  scannedByName: string;
+  createdAt: string;
+}
+
 interface LiveData {
   eventTitle: string;
   currency: string;
@@ -67,6 +75,8 @@ interface LiveData {
   unresolvedAlerts: DensityAlertEntry[];
   resolvedAlerts: ResolvedDensityAlertEntry[];
   volunteers: VolunteerCounts;
+  duplicateScans: DuplicateScanEntry[];
+  velocityFlags: VelocityFlag[];
 }
 
 export default function LiveEventPage() {
@@ -175,7 +185,7 @@ export default function LiveEventPage() {
     );
   }
 
-  const { stats, checkIns, vendorHourly, currency, activity, zoneDensity, unresolvedAlerts, resolvedAlerts, volunteers } = data;
+  const { stats, checkIns, vendorHourly, currency, activity, zoneDensity, unresolvedAlerts, resolvedAlerts, volunteers, duplicateScans, velocityFlags } = data;
   const maxCellCount = Math.max(1, ...vendorHourly.flatMap((v) => v.hours.map((h) => h.count)));
   const checkInPct = stats.capacityTotal > 0 ? Math.round((stats.totalCheckedIn / stats.capacityTotal) * 100) : 0;
 
@@ -431,6 +441,52 @@ export default function LiveEventPage() {
               <div className="flex items-center gap-3 text-xs text-muted">
                 {entry.amountCents !== null && <span className="font-semibold text-foreground">{formatCents(entry.amountCents, currency)}</span>}
                 <span>{new Date(entry.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <h2 className="mb-3 mt-8 font-semibold">Duplicate scan attempts</h2>
+      <p className="mb-3 -mt-2 text-xs text-muted">
+        A ticket code scanned again after it was already checked in — the strongest live sign of a shared or screenshotted ticket.
+      </p>
+      {duplicateScans.length === 0 ? (
+        <div className="card p-8 text-center text-muted">None so far.</div>
+      ) : (
+        <div className="card divide-y divide-border">
+          {duplicateScans.map((entry) => (
+            <div key={entry.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
+              <div className="flex items-center gap-2">
+                <span className="pill border-danger/40 bg-danger/10 text-danger">Re-scanned</span>
+                <span className="font-mono text-xs text-muted">{entry.ticketCode}</span>
+              </div>
+              <div className="flex items-center gap-3 text-xs text-muted">
+                <span>by {entry.scannedByName}</span>
+                <span>{new Date(entry.createdAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <h2 className="mb-3 mt-8 font-semibold">Shared payment numbers</h2>
+      <p className="mb-3 -mt-2 text-xs text-muted">
+        One mobile-money number funding several different buyer accounts in the last 30 minutes — visibility only, not a block (a shared
+        family phone is a normal false positive).
+      </p>
+      {velocityFlags.length === 0 ? (
+        <div className="card p-8 text-center text-muted">None so far.</div>
+      ) : (
+        <div className="card divide-y divide-border">
+          {velocityFlags.map((flag) => (
+            <div key={flag.phone} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
+              <div className="flex items-center gap-2">
+                <span className="pill border-warn/40 bg-warn/10 text-warn">{flag.distinctBuyers} accounts</span>
+                <span className="font-mono text-xs text-muted">{flag.phone}</span>
+              </div>
+              <div className="text-xs text-muted">
+                {flag.orderCount} order{flag.orderCount === 1 ? "" : "s"}, {flag.totalTickets} ticket{flag.totalTickets === 1 ? "" : "s"}
               </div>
             </div>
           ))}

@@ -31,7 +31,8 @@ function toListItem(pool: {
   };
 }
 
-export default async function PoolsPage({ searchParams }: { searchParams: { startTicketTypeId?: string } }) {
+export default async function PoolsPage(props: { searchParams: Promise<{ startTicketTypeId?: string }> }) {
+  const searchParams = await props.searchParams;
   const session = await auth();
   if (!session?.user?.id) {
     redirect("/login?callbackUrl=/account/pools");

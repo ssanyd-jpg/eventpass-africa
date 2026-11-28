@@ -17,7 +17,7 @@ export const metadata: Metadata = {
 };
 
 interface EventsPageProps {
-  searchParams: {
+  searchParams: Promise<{
     page?: string;
     eventType?: string;
     city?: string;
@@ -25,10 +25,11 @@ interface EventsPageProps {
     dateTo?: string;
     search?: string;
     notice?: string;
-  };
+  }>;
 }
 
-export default async function EventsPage({ searchParams: params }: EventsPageProps) {
+export default async function EventsPage(props: EventsPageProps) {
+  const params = await props.searchParams;
   const filters = {
     page: params.page ? Number(params.page) : 1,
     eventType: params.eventType || undefined,

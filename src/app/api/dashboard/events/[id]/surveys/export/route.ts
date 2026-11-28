@@ -5,7 +5,8 @@ import { slugify } from "@/lib/format";
 
 // Mirrors the sponsor-leads export route exactly — session-authenticated,
 // GATE_CREW blocked, org-scoped lookup, text/csv attachment.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

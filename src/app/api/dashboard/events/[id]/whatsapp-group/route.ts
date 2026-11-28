@@ -8,7 +8,8 @@ import { eventHasEnded } from "@/lib/carry-over";
 // fetch the main event dashboard page uses for its revoke-link reminder
 // banner. Same access rule as resale/waitlist's own data routes: any org
 // member except GATE_CREW, then the event must belong to the caller's org.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

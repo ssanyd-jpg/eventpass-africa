@@ -1,4 +1,4 @@
-import withPWAInit from "next-pwa";
+import withPWAInit from "@ducanh2912/next-pwa";
 import withBundleAnalyzerInit from "@next/bundle-analyzer";
 
 // Session 22 performance audit — `ANALYZE=true npm run build` opens the
@@ -8,13 +8,18 @@ const withBundleAnalyzer = withBundleAnalyzerInit({
   enabled: process.env.ANALYZE === "true",
 });
 
+// @ducanh2912/next-pwa (the maintained fork we migrated to — see
+// DEPLOYMENT.md's upgrade note) moved skipWaiting/runtimeCaching under a
+// nested workboxOptions object; dest/register/disable/cacheOnFrontEndNav
+// stayed top-level. Only the nesting changed, not any of the values below.
 const withPWA = withPWAInit({
   dest: "public",
   register: true,
-  skipWaiting: true,
   disable: process.env.NODE_ENV === "development",
   cacheOnFrontEndNav: true,
-  runtimeCaching: [
+  workboxOptions: {
+    skipWaiting: true,
+    runtimeCaching: [
     {
       urlPattern: /^https:\/\/picsum\.photos\/.*/i,
       handler: "CacheFirst",
@@ -56,7 +61,8 @@ const withPWA = withPWAInit({
         expiration: { maxEntries: 64, maxAgeSeconds: 60 * 60 * 24 * 7 },
       },
     },
-  ],
+    ],
+  },
 });
 
 const csp = [

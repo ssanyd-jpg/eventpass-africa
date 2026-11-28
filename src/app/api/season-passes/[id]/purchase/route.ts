@@ -11,7 +11,8 @@ const purchaseSchema = z.object({
 // Buying requires an account (the pass has to land somewhere — mirrors
 // resale's own buy route), unlike viewing the pass on /season-passes/[id],
 // which is public.
-export async function POST(request: Request, { params }: { params: { id: string } }) {
+export async function POST(request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in to buy a season pass." }, { status: 401 });

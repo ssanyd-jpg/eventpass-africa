@@ -9,7 +9,8 @@ import { slugify } from "@/lib/format";
 // above it — a SPONSOR session whose sponsorId matches the route param,
 // never an organiser session (this file lives in the sponsor portal, not
 // the organiser dashboard).
-export async function GET(request: Request, { params }: { params: { sponsorId: string } }) {
+export async function GET(request: Request, props: { params: Promise<{ sponsorId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (session?.user?.role !== "SPONSOR" || session.user.sponsorId !== params.sponsorId) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });

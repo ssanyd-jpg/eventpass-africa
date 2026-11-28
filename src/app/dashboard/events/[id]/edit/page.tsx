@@ -39,6 +39,14 @@ interface DraftTicketType {
   // monitoring). "" = not set, same string-input convention as priceMajor/
   // quantity above.
   physicalCapacity: string;
+  // Session 41 — GENERAL (default) | EXHIBITOR_SPACE, see TicketType.kind's
+  // schema comment. exhibitorZone/dimensionsLabel/staffPassesPerSpace are
+  // only meaningful when kind is EXHIBITOR_SPACE; "" = not set, same
+  // string-input convention as priceMajor/quantity above.
+  kind: "GENERAL" | "EXHIBITOR_SPACE";
+  exhibitorZone: string;
+  dimensionsLabel: string;
+  staffPassesPerSpace: string;
 }
 
 interface DraftQuestion {
@@ -123,10 +131,13 @@ export default function EditEventPage() {
   const [endsAt, setEndsAt] = useState("");
   const [carryOverEnabled, setCarryOverEnabled] = useState(false);
   const [transferEnabled, setTransferEnabled] = useState(false);
+  const [rotatingQrEnabled, setRotatingQrEnabled] = useState(false);
   const [eventType, setEventType] = useState<EventType>("GENERAL");
   const [ticketTypes, setTicketTypes] = useState<DraftTicketType[]>([]);
   const [vendorApplicationsOpen, setVendorApplicationsOpen] = useState(false);
   const [vendorStallFeeMajor, setVendorStallFeeMajor] = useState("0");
+  const [exhibitorBookingEnabled, setExhibitorBookingEnabled] = useState(false);
+  const [exhibitorBookingCutoffHours, setExhibitorBookingCutoffHours] = useState("0");
   const [questions, setQuestions] = useState<DraftQuestion[]>([]);
   const [surveyQuestions, setSurveyQuestions] = useState<DraftQuestion[]>([]);
   const [discountCodes, setDiscountCodes] = useState<DraftDiscountCode[]>([]);
@@ -223,9 +234,12 @@ export default function EditEventPage() {
       setEndsAt(event.endsAt ? isoToLocalInput(event.endsAt) : "");
       setCarryOverEnabled(event.carryOverEnabled);
       setTransferEnabled(event.transferEnabled ?? false);
+      setRotatingQrEnabled(event.rotatingQrEnabled ?? false);
       setEventType(event.eventType);
       setVendorApplicationsOpen(event.vendorApplicationsOpen);
       setVendorStallFeeMajor(String(event.vendorStallFeeCents / 100));
+      setExhibitorBookingEnabled(event.exhibitorBookingEnabled ?? false);
+      setExhibitorBookingCutoffHours(String(event.exhibitorBookingCutoffHours ?? 0));
       setWaiverText(event.waiverText ?? "");
       setQuestions(
         (event.registrationQuestions ?? []).map((q) => ({
@@ -249,6 +263,10 @@ export default function EditEventPage() {
         isFastTrack: tt.isFastTrack ?? false,
         pricingStrategy: tt.pricingStrategy ?? "FIXED",
         physicalCapacity: tt.physicalCapacity != null ? String(tt.physicalCapacity) : "",
+        kind: tt.kind ?? "GENERAL",
+        exhibitorZone: tt.exhibitorZone ?? "",
+        dimensionsLabel: tt.dimensionsLabel ?? "",
+        staffPassesPerSpace: tt.staffPassesPerSpace ? String(tt.staffPassesPerSpace) : "",
         pricingTiers: (tt.pricingTiers ?? []).map((pt) => ({
           key: pt.id,
           id: pt.id,
@@ -513,6 +531,10 @@ export default function EditEventPage() {
         priceCents: tier.priceCents,
       })),
       physicalCapacity: t.physicalCapacity.trim() ? parseInt(t.physicalCapacity, 10) : null,
+      kind: t.kind,
+      exhibitorZone: t.kind === "EXHIBITOR_SPACE" ? t.exhibitorZone.trim() || null : null,
+      dimensionsLabel: t.kind === "EXHIBITOR_SPACE" ? t.dimensionsLabel.trim() || null : null,
+      staffPassesPerSpace: t.kind === "EXHIBITOR_SPACE" && t.staffPassesPerSpace ? parseInt(t.staffPassesPerSpace, 10) : 0,
     }));
 
     // The server payload keeps `id` genuinely undefined for new ticket
@@ -528,6 +550,10 @@ export default function EditEventPage() {
       pricingStrategy: t.pricingStrategy,
       pricingTiers: tiersForTicketType(t),
       physicalCapacity: t.physicalCapacity.trim() ? parseInt(t.physicalCapacity, 10) : null,
+      kind: t.kind,
+      exhibitorZone: t.kind === "EXHIBITOR_SPACE" ? t.exhibitorZone.trim() || null : null,
+      dimensionsLabel: t.kind === "EXHIBITOR_SPACE" ? t.dimensionsLabel.trim() || null : null,
+      staffPassesPerSpace: t.kind === "EXHIBITOR_SPACE" && t.staffPassesPerSpace ? parseInt(t.staffPassesPerSpace, 10) : 0,
     }));
 
     const vendorStallFeeCents = Math.round(parseFloat(vendorStallFeeMajor || "0") * 100);
@@ -595,9 +621,12 @@ export default function EditEventPage() {
       endsAt: endsAt ? new Date(endsAt).toISOString() : null,
       carryOverEnabled,
       transferEnabled,
+      rotatingQrEnabled,
       eventType,
       vendorApplicationsOpen,
       vendorStallFeeCents,
+      exhibitorBookingEnabled,
+      exhibitorBookingCutoffHours: parseInt(exhibitorBookingCutoffHours || "0", 10),
       waiverText: waiverText.trim() || null,
       ticketTypes: [
         ...event.ticketTypes.filter((tt) => !localTicketTypes.some((u) => u.id === tt.id)),
@@ -620,9 +649,12 @@ export default function EditEventPage() {
       endsAt: endsAt ? new Date(endsAt).toISOString() : null,
       carryOverEnabled,
       transferEnabled,
+      rotatingQrEnabled,
       eventType,
       vendorApplicationsOpen,
       vendorStallFeeCents,
+      exhibitorBookingEnabled,
+      exhibitorBookingCutoffHours: parseInt(exhibitorBookingCutoffHours || "0", 10),
       waiverText: waiverText.trim() || null,
       ticketTypes: payloadTicketTypes.map((t) => ({
         id: t.id,
@@ -634,6 +666,10 @@ export default function EditEventPage() {
         isFastTrack: t.isFastTrack,
         pricingStrategy: t.pricingStrategy,
         pricingTiers: t.pricingTiers,
+        kind: t.kind,
+        exhibitorZone: t.exhibitorZone,
+        dimensionsLabel: t.dimensionsLabel,
+        staffPassesPerSpace: t.staffPassesPerSpace,
       })),
       registrationQuestions: payloadQuestions,
       discountCodes: payloadDiscountCodes,
@@ -815,19 +851,38 @@ export default function EditEventPage() {
           <div>
             <div className="mb-2 flex items-center justify-between">
               <label className="label !mb-0">Ticket types</label>
-              <button
-                type="button"
-                className="text-xs font-medium text-accent-hover"
-                onClick={() =>
-                  setTicketTypes((rows) => [
-                    ...rows,
-                    { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "" },
-                  ])
-                }
-              >
-                + Add ticket type
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  className="text-xs font-medium text-accent-hover"
+                  onClick={() =>
+                    setTicketTypes((rows) => [
+                      ...rows,
+                      { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "", kind: "GENERAL", exhibitorZone: "", dimensionsLabel: "", staffPassesPerSpace: "" },
+                    ])
+                  }
+                >
+                  + Add ticket type
+                </button>
+                <button
+                  type="button"
+                  className="text-xs font-medium text-accent-hover"
+                  onClick={() =>
+                    setTicketTypes((rows) => [
+                      ...rows,
+                      { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "", kind: "EXHIBITOR_SPACE", exhibitorZone: "", dimensionsLabel: "", staffPassesPerSpace: "0" },
+                    ])
+                  }
+                >
+                  + Add exhibitor space
+                </button>
+              </div>
             </div>
+            <p className="mb-2 text-xs text-muted">
+              An exhibitor space is a self-service bookable booth/table/stall (paid instantly, like a ticket) —
+              distinct from the approval-gated vendor applications below. Buyers see spaces grouped by zone on the
+              public event page when exhibitor booking is turned on.
+            </p>
             <div className="space-y-3">
               {ticketTypes.map((t) => (
                 <div key={t.key} className="grid grid-cols-2 items-center gap-2 rounded-lg border border-border p-3 sm:grid-cols-[1fr_110px_80px_auto] sm:border-0 sm:p-0">
@@ -873,6 +928,34 @@ export default function EditEventPage() {
                   </label>
                   {t.quantitySold > 0 && (
                     <p className="col-span-2 -mt-1 text-xs text-muted sm:col-span-4">{t.quantitySold} already sold</p>
+                  )}
+                  {t.kind === "EXHIBITOR_SPACE" && (
+                    <div className="col-span-2 grid grid-cols-2 gap-2 rounded-lg border border-border p-3 sm:col-span-4 sm:grid-cols-3">
+                      <input
+                        placeholder="Zone (e.g. Food & Culinary Village)"
+                        className="input col-span-2 sm:col-span-1"
+                        value={t.exhibitorZone}
+                        onChange={(e) => updateTicketType(t.key, { exhibitorZone: e.target.value })}
+                      />
+                      <input
+                        placeholder="Dimensions (e.g. 3m x 3m)"
+                        className="input"
+                        value={t.dimensionsLabel}
+                        onChange={(e) => updateTicketType(t.key, { dimensionsLabel: e.target.value })}
+                      />
+                      <input
+                        placeholder="Staff passes per space"
+                        type="number"
+                        min="0"
+                        className="input"
+                        value={t.staffPassesPerSpace}
+                        onChange={(e) => updateTicketType(t.key, { staffPassesPerSpace: e.target.value })}
+                      />
+                      <p className="col-span-2 text-xs text-muted sm:col-span-3">
+                        Spaces sharing the same zone name are grouped into one card on the public page. Each booking
+                        auto-issues this many scannable staff-pass tickets.
+                      </p>
+                    </div>
                   )}
                   <div className="col-span-2 flex flex-col gap-2 sm:col-span-4 sm:flex-row sm:items-center">
                     <input
@@ -993,6 +1076,22 @@ export default function EditEventPage() {
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
+              checked={rotatingQrEnabled}
+              onChange={(e) => setRotatingQrEnabled(e.target.checked)}
+            />
+            <span className="label !mb-0">Rotating ticket QR (anti-sharing)</span>
+          </label>
+          <p className="mt-1 text-xs text-muted">
+            When an attendee opens their ticket in the app, the QR refreshes every ~45 seconds — a screenshot goes
+            stale fast, making a shared ticket far less useful. The emailed/PDF QR and manual code entry are
+            unaffected and keep working exactly as before.
+          </p>
+        </div>
+
+        <div className="border-t border-border pt-5">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
               checked={vendorApplicationsOpen}
               onChange={(e) => setVendorApplicationsOpen(e.target.checked)}
             />
@@ -1014,6 +1113,36 @@ export default function EditEventPage() {
                 onChange={(e) => setVendorStallFeeMajor(e.target.value)}
               />
               <p className="mt-1 text-xs text-muted">0 means vendors apply for free.</p>
+            </div>
+          )}
+        </div>
+
+        <div className="border-t border-border pt-5">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={exhibitorBookingEnabled}
+              onChange={(e) => setExhibitorBookingEnabled(e.target.checked)}
+            />
+            <span className="label !mb-0">Self-service exhibitor space booking</span>
+          </label>
+          <p className="mt-1 text-xs text-muted">
+            Shows a zone-grouped &quot;Book exhibition space&quot; section on the public event page, paid instantly
+            by mobile money — separate from the approval-gated vendor applications above. Add one or more
+            &quot;+ Add exhibitor space&quot; ticket types above to define what&apos;s for sale.
+          </p>
+          {exhibitorBookingEnabled && (
+            <div className="mt-3">
+              <label className="label" htmlFor="exhibitorBookingCutoffHours">Booking cutoff (hours before start)</label>
+              <input
+                id="exhibitorBookingCutoffHours"
+                type="number"
+                min="0"
+                className="input sm:max-w-[160px]"
+                value={exhibitorBookingCutoffHours}
+                onChange={(e) => setExhibitorBookingCutoffHours(e.target.value)}
+              />
+              <p className="mt-1 text-xs text-muted">0 means bookings stay open right up to the event start.</p>
             </div>
           )}
         </div>

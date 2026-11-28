@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import LegalDocument, { LegalSection, Placeholder } from "@/components/LegalDocument";
 
 export const metadata: Metadata = {
@@ -101,7 +102,7 @@ export default function TermsOfServicePage() {
           <li>
             You&apos;re responsible for how you use the attendee information Chaap gives you access to — only use
             it to run your event, and don&apos;t share it beyond what&apos;s reasonably needed for that. Our{" "}
-            <a href="/privacy">Privacy Policy</a> covers exactly what you can see.
+            <Link href="/privacy">Privacy Policy</Link> covers exactly what you can see.
           </li>
           <li>
             Settlement of funds you&apos;ve collected happens on the schedule, and to the payout account, shown in
@@ -173,7 +174,7 @@ export default function TermsOfServicePage() {
       <LegalSection title="Ending your account">
         <p>
           You can delete your account at any time from Account → Settings (see our{" "}
-          <a href="/privacy">Privacy Policy</a> for what that does). We can suspend or terminate your access if you
+          <Link href="/privacy">Privacy Policy</Link> for what that does). We can suspend or terminate your access if you
           seriously or repeatedly breach these Terms.
         </p>
       </LegalSection>

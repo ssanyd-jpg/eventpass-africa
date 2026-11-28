@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents, formatDateTime } from "@/lib/format";
 import { customerStatsByBuyer } from "@/lib/analytics";
 import { getCustomerListData } from "@/lib/analytics-data";
@@ -19,6 +20,9 @@ export default async function CustomersPage() {
     redirect("/login?callbackUrl=/dashboard/customers");
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "customerCrm"))) {
     redirect("/dashboard");
   }
 

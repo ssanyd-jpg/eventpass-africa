@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { auth } from "@/auth";
 import { logAudit } from "@/lib/audit";
+import { requireOrgFeature } from "@/lib/org-features";
 import { createReward, toggleReward, type CreateRewardInput } from "@/lib/loyalty-rewards";
 
 // OWNER or STAFF, not GATE_CREW — same rule as the resale/waitlist settings
@@ -12,6 +13,7 @@ async function requireViewer() {
   if (!session?.user?.id || session.user.organizationRole === "GATE_CREW") {
     throw new Error("Forbidden");
   }
+  await requireOrgFeature(session.user.organizationId, "loyalty");
   return session;
 }
 

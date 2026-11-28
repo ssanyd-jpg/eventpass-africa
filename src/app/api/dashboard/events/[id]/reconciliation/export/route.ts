@@ -7,7 +7,8 @@ import { getReconciliationData, buildReconciliationCsv } from "@/lib/reconciliat
 // src/app/api/dashboard/analytics/export/route.ts (buildCsvDocument via a
 // lib helper, text/csv attachment response). Same access rule as the
 // reconciliation data route beside it.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

@@ -3,7 +3,8 @@ import { auth } from "@/auth";
 import { cancelListing } from "@/lib/resale";
 
 // Cancel a listing. Only its seller can — cancelListing enforces that.
-export async function DELETE(_request: Request, { params }: { params: { listingId: string } }) {
+export async function DELETE(_request: Request, props: { params: Promise<{ listingId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in required." }, { status: 401 });

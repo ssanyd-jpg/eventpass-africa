@@ -12,7 +12,8 @@ import { getTransferByToken, acceptTransfer } from "@/lib/ticket-transfer";
 // GET: public-ish lookup by raw token (same threat model as an
 // OrganizationInvite link) so the accept page can render its two branches
 // (existing-account sign-in vs inline sign-up) before the visitor acts.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const info = await getTransferByToken(params.id);
   if (!info) {
     return NextResponse.json({ ok: false, error: "This transfer link is invalid." }, { status: 404 });
@@ -22,7 +23,8 @@ export async function GET(_request: Request, { params }: { params: { id: string 
 
 // POST: accept — requires the visitor to already be signed in with a
 // matching email, mirrors organization/accept/route.ts exactly.
-export async function POST(_request: Request, { params }: { params: { id: string } }) {
+export async function POST(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id || !session.user.email) {
     return NextResponse.json({ ok: false, error: "Sign in to accept this ticket." }, { status: 401 });

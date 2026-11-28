@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents, formatDate } from "@/lib/format";
 import { listSeasonPasses } from "@/lib/season-pass";
 import SeasonPassForm from "./SeasonPassForm";
@@ -23,6 +24,9 @@ export default async function SeasonPassesPage() {
     redirect("/login?callbackUrl=/dashboard/season-passes");
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "seasonPasses"))) {
     redirect("/dashboard");
   }
 

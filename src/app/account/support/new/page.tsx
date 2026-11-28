@@ -4,11 +4,12 @@ import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { createTicket } from "../actions";
 
-export default async function NewSupportTicketPage({
-  searchParams,
-}: {
-  searchParams: { eventId?: string };
-}) {
+export default async function NewSupportTicketPage(
+  props: {
+    searchParams: Promise<{ eventId?: string }>;
+  }
+) {
+  const searchParams = await props.searchParams;
   const session = await auth();
   const eventId = searchParams.eventId;
   if (!session?.user?.id) {

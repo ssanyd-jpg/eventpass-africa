@@ -15,7 +15,8 @@ import { getSponsorCampaignComparison } from "@/lib/sponsor-campaign-analytics-d
 // dashboard's existing 60s cadence for free. null when the sponsor has
 // fewer than 2 active campaigns (see getSponsorCampaignComparison's
 // `eligible` flag) — the page hides the section entirely in that case.
-export async function GET(request: Request, { params }: { params: { sponsorId: string } }) {
+export async function GET(request: Request, props: { params: Promise<{ sponsorId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (session?.user?.role !== "SPONSOR" || session.user.sponsorId !== params.sponsorId) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });

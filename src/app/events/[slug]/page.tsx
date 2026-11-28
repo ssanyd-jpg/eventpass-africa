@@ -16,10 +16,11 @@ import EventDetailClient from "./EventDetailClient";
 const SITE_URL = process.env.NEXTAUTH_URL ?? "https://chaap.africa";
 
 interface EventDetailPageProps {
-  params: { slug: string };
+  params: Promise<{ slug: string }>;
 }
 
-export async function generateMetadata({ params }: EventDetailPageProps): Promise<Metadata> {
+export async function generateMetadata(props: EventDetailPageProps): Promise<Metadata> {
+  const params = await props.params;
   const event = await getPublicEventSeo(params.slug);
   if (!event) {
     return { title: "Event not found — Chaap" };
@@ -47,7 +48,8 @@ export async function generateMetadata({ params }: EventDetailPageProps): Promis
   };
 }
 
-export default async function EventDetailPage({ params }: EventDetailPageProps) {
+export default async function EventDetailPage(props: EventDetailPageProps) {
+  const params = await props.params;
   const event = await getPublicEventSeo(params.slug);
 
   // Session 32 — "Resale tickets available" link, only when this event has

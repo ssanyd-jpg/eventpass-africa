@@ -11,7 +11,8 @@ const listSchema = z.object({ askingPrice: z.number().int() });
 // Plain authenticated route, not a queueOp/sync mutation — same reasoning as
 // /api/tickets/transfer: listing a ticket is an inherently online action that
 // needs to report success/failure synchronously.
-export async function POST(request: Request, { params }: { params: { ticketId: string } }) {
+export async function POST(request: Request, props: { params: Promise<{ ticketId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in to list a ticket." }, { status: 401 });

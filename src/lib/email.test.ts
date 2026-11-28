@@ -98,4 +98,26 @@ describe("buildOrderConfirmationHtml", () => {
     expect(html).toContain("FREE-00002");
     expect(html).toContain("TZS 0");
   });
+
+  it("omits the live-ticket link when viewLiveTicketUrl isn't given (non-rotating event)", async () => {
+    const html = await buildOrderConfirmationHtml({
+      buyerName: "Asha Buyer",
+      eventTitle: "Community Fun Run",
+      totalFormatted: "TZS 0",
+      ticketCodes: ["FREE-00001"],
+    });
+    expect(html).not.toContain("live ticket");
+  });
+
+  it("includes a live-ticket link when viewLiveTicketUrl is given (rotatingQrEnabled event)", async () => {
+    const html = await buildOrderConfirmationHtml({
+      buyerName: "Asha Buyer",
+      eventTitle: "Community Fun Run",
+      totalFormatted: "TZS 0",
+      ticketCodes: ["FREE-00001"],
+      viewLiveTicketUrl: "https://chaap.africa/orders/order-1",
+    });
+    expect(html).toContain('href="https://chaap.africa/orders/order-1"');
+    expect(html).toContain("live ticket");
+  });
 });

@@ -110,6 +110,12 @@ export async function buildOrderConfirmationHtml(input: {
   totalFormatted: string;
   ticketCodes: string[];
   extraLines?: string[];
+  // Set only when the event has Event.rotatingQrEnabled on — the QR/code
+  // above always stays static (email can't carry a rotating image, see
+  // TicketQr.tsx's own comment), but this links to the live ticket view
+  // where it rotates, for buyers who want the stronger path. Omitted
+  // entirely for a non-rotating event — no behavior change for those.
+  viewLiveTicketUrl?: string;
 }): Promise<string> {
   const baseUrl = process.env.NEXTAUTH_URL ?? "";
   const ticketsHtml = input.ticketCodes
@@ -125,6 +131,9 @@ export async function buildOrderConfirmationHtml(input: {
   const extraHtml = (input.extraLines ?? [])
     .map((line) => `<p style="color:${EMAIL_MUTED};font-size:13px;margin:4px 0;">${line}</p>`)
     .join("");
+  const liveTicketHtml = input.viewLiveTicketUrl
+    ? `<p style="margin:12px 0 0;font-size:13px;"><a href="${input.viewLiveTicketUrl}" style="color:${EMAIL_ACCENT};font-weight:700;">For extra security, view your live ticket →</a></p>`
+    : "";
 
   const bodyHtml = `
     <p style="margin:0 0 4px;font-size:12px;font-weight:700;letter-spacing:0.08em;color:${EMAIL_ACCENT};text-transform:uppercase;">You're going!</p>
@@ -134,11 +143,64 @@ export async function buildOrderConfirmationHtml(input: {
     ${ticketsHtml}
     ${extraHtml}
     <p style="margin:20px 0 0;font-size:13px;color:${EMAIL_MUTED};">Show a QR code above, or its code, at the gate for entry.</p>
+    ${liveTicketHtml}
   `;
 
   return renderEmailShell({
     baseUrl,
     previewText: `Your tickets for ${input.eventTitle} are confirmed.`,
+    bodyHtml,
+  });
+}
+
+// Session 41 — sibling to buildOrderConfirmationHtml above for a self-service
+// exhibitor-space booking (see TicketType.kind's schema comment). Built on
+// the same shell/QR-hosting approach; the one structural difference is
+// listing booked space tiers (not a flat ticket-code list) before the staff-
+// pass QR block, since a buyer books "a space," not "N identical tickets."
+export async function buildExhibitorBookingConfirmationHtml(input: {
+  buyerName: string;
+  eventTitle: string;
+  totalFormatted: string;
+  spaces: Array<{ zone: string | null; label: string; quantity: number }>;
+  staffPassCodes: string[];
+}): Promise<string> {
+  const baseUrl = process.env.NEXTAUTH_URL ?? "";
+  const spacesHtml = input.spaces
+    .map(
+      (s) => `
+        <div style="margin:8px 0;padding:14px 16px;background:#fbf9f7;border:1px solid ${EMAIL_BORDER};border-radius:10px;">
+          <p style="margin:0;font-size:14px;font-weight:700;color:${EMAIL_INK};">${s.quantity}× ${s.label}</p>
+          ${s.zone ? `<p style="margin:2px 0 0;font-size:12px;color:${EMAIL_MUTED};">${s.zone}</p>` : ""}
+        </div>
+      `
+    )
+    .join("");
+  const passesHtml = input.staffPassCodes
+    .map(
+      (code) => `
+        <div style="margin:16px 0;padding:18px;text-align:center;background:#fbf9f7;border:1px dashed ${EMAIL_BORDER};border-radius:12px;">
+          <img src="${baseUrl}/api/tickets/${encodeURIComponent(code)}/qr.png" width="160" height="160" alt="QR code for staff pass ${code}" style="display:block;margin:0 auto;border-radius:8px;" />
+          <p style="font-family:'SF Mono',Consolas,monospace;font-size:18px;font-weight:700;letter-spacing:2px;margin:14px 0 0;color:${EMAIL_INK};">${code}</p>
+        </div>
+      `
+    )
+    .join("");
+
+  const bodyHtml = `
+    <p style="margin:0 0 4px;font-size:12px;font-weight:700;letter-spacing:0.08em;color:${EMAIL_ACCENT};text-transform:uppercase;">You're booked in!</p>
+    <h1 style="margin:0 0 16px;font-size:21px;font-weight:800;color:${EMAIL_INK};">${input.eventTitle}</h1>
+    <p style="margin:0 0 4px;font-size:14px;color:${EMAIL_INK};">Hi ${input.buyerName}, your exhibitor space booking is confirmed.</p>
+    <p style="margin:0 0 20px;font-size:14px;color:${EMAIL_INK};">Total paid: <strong>${input.totalFormatted}</strong></p>
+    <p style="margin:0 0 8px;font-size:13px;font-weight:700;color:${EMAIL_INK};">Your booked space(s)</p>
+    ${spacesHtml}
+    ${passesHtml ? `<p style="margin:20px 0 8px;font-size:13px;font-weight:700;color:${EMAIL_INK};">Exhibitor staff passes</p>${passesHtml}` : ""}
+    <p style="margin:20px 0 0;font-size:13px;color:${EMAIL_MUTED};">Show a staff-pass QR code (or its code) at the gate for entry.</p>
+  `;
+
+  return renderEmailShell({
+    baseUrl,
+    previewText: `Your exhibitor space booking for ${input.eventTitle} is confirmed.`,
     bodyHtml,
   });
 }

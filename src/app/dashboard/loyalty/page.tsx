@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatDate } from "@/lib/format";
 import { listRewards } from "@/lib/loyalty-rewards";
 import RewardForm from "./RewardForm";
@@ -30,6 +31,9 @@ export default async function LoyaltyRewardsPage() {
     redirect("/login?callbackUrl=/dashboard/loyalty");
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "loyalty"))) {
     redirect("/dashboard");
   }
 

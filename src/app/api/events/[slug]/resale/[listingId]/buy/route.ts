@@ -12,7 +12,11 @@ const buySchema = z.object({
 // Buying requires an account (the ticket has to land somewhere), unlike
 // browsing the marketplace, which is public. The listing must belong to the
 // event in the URL, so a listing id can't be bought through the wrong page.
-export async function POST(request: Request, { params }: { params: { slug: string; listingId: string } }) {
+export async function POST(
+  request: Request,
+  props: { params: Promise<{ slug: string; listingId: string }> }
+) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, error: "Sign in to buy a ticket." }, { status: 401 });

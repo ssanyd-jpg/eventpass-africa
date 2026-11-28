@@ -12,7 +12,8 @@ import QRCode from "qrcode";
 // to use the same slug name — the value it carries is actually the ticket's
 // `code` field, not its DB id, and the URL path itself is unaffected either
 // way: /api/tickets/<code>/qr.png.
-export async function GET(_request: Request, { params }: { params: { ticketId: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ ticketId: string }> }) {
+  const params = await props.params;
   const code = params.ticketId;
   const buffer = await QRCode.toBuffer(code, { margin: 1, width: 180 });
   return new NextResponse(new Uint8Array(buffer), {

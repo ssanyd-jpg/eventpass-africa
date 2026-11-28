@@ -1,6 +1,7 @@
 import { redirect, notFound } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents, formatDate, formatDateTime } from "@/lib/format";
 import { getSeasonPassDetail } from "@/lib/season-pass";
 import EventLinker from "./EventLinker";
@@ -21,12 +22,16 @@ const RENEWAL_STYLE: Record<string, string> = {
   EXPIRED: "pill",
 };
 
-export default async function SeasonPassDetailPage({ params }: { params: { id: string } }) {
+export default async function SeasonPassDetailPage(props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/dashboard/season-passes/${params.id}`);
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "seasonPasses"))) {
     redirect("/dashboard");
   }
 

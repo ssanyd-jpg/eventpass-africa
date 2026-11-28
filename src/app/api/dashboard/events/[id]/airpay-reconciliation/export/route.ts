@@ -7,7 +7,8 @@ import { slugify } from "@/lib/format";
 // CSV export of the full transaction list (point 3) — same shape as the
 // Session 9 reconciliation export beside it, but OWNER only, matching the
 // data route above.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

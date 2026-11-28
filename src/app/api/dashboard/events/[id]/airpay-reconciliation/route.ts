@@ -7,7 +7,8 @@ import { getAirpayReconciliationData, canAccessAirpayReconciliation } from "@/li
 // airpay-reconciliation/page.tsx). OWNER only — this is financial data,
 // stricter than the Session 9 cash-reconciliation/forecast routes beside
 // it, which only block GATE_CREW.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

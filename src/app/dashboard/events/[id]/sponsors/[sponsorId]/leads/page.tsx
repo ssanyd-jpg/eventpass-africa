@@ -4,11 +4,12 @@ import { auth } from "@/auth";
 import { getSponsor, getSponsorLeads } from "@/lib/sponsor-leads";
 import { formatDateTime } from "@/lib/format";
 
-export default async function SponsorLeadsPage({
-  params,
-}: {
-  params: { id: string; sponsorId: string };
-}) {
+export default async function SponsorLeadsPage(
+  props: {
+    params: Promise<{ id: string; sponsorId: string }>;
+  }
+) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/dashboard/events/${params.id}/sponsors/${params.sponsorId}/leads`);

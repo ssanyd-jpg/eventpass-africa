@@ -8,7 +8,8 @@ import { joinWaitlist } from "@/lib/waitlist";
 // session happens to exist; a logged-out buyer still gets a full guest
 // entry, same as vendor applications require a session but this deliberately
 // doesn't.
-export async function POST(request: Request, { params }: { params: { slug: string } }) {
+export async function POST(request: Request, props: { params: Promise<{ slug: string }> }) {
+  const params = await props.params;
   const body = await request.json().catch(() => null);
   if (
     !body ||

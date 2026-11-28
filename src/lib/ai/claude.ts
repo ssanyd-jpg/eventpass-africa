@@ -28,16 +28,19 @@ export interface ClaudeCallInput {
   prompt: string;
   maxTokens?: number;
   model?: string;
+  // Prior turns of a multi-turn conversation, oldest first. `prompt` is
+  // always sent as the final "user" turn after these. Optional — every
+  // single-turn caller (description/support-assist/survey-summary) omits
+  // it and is unaffected.
+  history?: { role: "user" | "assistant"; content: string }[];
 }
 
 export type ClaudeCallResult =
   | { ok: true; text: string }
   | { ok: false; reason: "NOT_CONFIGURED" | "REQUEST_FAILED"; message: string };
 
-// Single call point — one system prompt, one user turn, plain text back. No
-// tool use, no streaming, no multi-turn: every feature in this pass is a
-// single request/response. If a future feature needs multi-turn, extend the
-// signature then — don't speculatively build it now.
+// Single call point — one system prompt, N turns, plain text back. No tool
+// use, no streaming.
 export async function callClaude(input: ClaudeCallInput): Promise<ClaudeCallResult> {
   if (!isClaudeConfigured()) {
     return { ok: false, reason: "NOT_CONFIGURED", message: "ANTHROPIC_API_KEY is not set on this deployment." };
@@ -56,7 +59,7 @@ export async function callClaude(input: ClaudeCallInput): Promise<ClaudeCallResu
         model: input.model ?? DEFAULT_MODEL,
         max_tokens: input.maxTokens ?? 1024,
         system: input.system,
-        messages: [{ role: "user", content: input.prompt }],
+        messages: [...(input.history ?? []), { role: "user", content: input.prompt }],
       }),
     });
   } catch (err) {

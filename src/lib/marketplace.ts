@@ -66,7 +66,12 @@ const publicEventSelect = {
   eventType: true,
   currency: true,
   organization: { select: { name: true } },
-  ticketTypes: { select: { priceCents: true, quantityTotal: true, quantitySold: true } },
+  // Session 41 — scoped to consumer admission tiers only: an
+  // EXHIBITOR_SPACE/EXHIBITOR_STAFF_PASS row (see TicketType.kind's schema
+  // comment) would otherwise skew computeEventPricing's lowest-price/
+  // sold-out/selling-fast figures with booth pricing/inventory that has
+  // nothing to do with ticket availability.
+  ticketTypes: { where: { kind: "GENERAL" }, select: { priceCents: true, quantityTotal: true, quantitySold: true } },
 } as const;
 
 export interface PublicEventListItem {
@@ -245,7 +250,8 @@ export async function getPublicEventSeo(slug: string): Promise<PublicEventSeo | 
       currency: true,
       status: true,
       organization: { select: { name: true } },
-      ticketTypes: { select: { priceCents: true, quantityTotal: true, quantitySold: true } },
+      // Session 41 — see publicEventSelect's identical comment above.
+      ticketTypes: { where: { kind: "GENERAL" }, select: { priceCents: true, quantityTotal: true, quantitySold: true } },
     },
   });
   if (!event) return null;
