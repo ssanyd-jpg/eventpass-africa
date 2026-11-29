@@ -602,7 +602,7 @@ function EventDetailContent() {
                               href={`/account/pools?startTicketTypeId=${tt.id}`}
                               className="text-xs font-medium text-accent-hover"
                             >
-                              Start a group pool for this ticket
+                              Start a group pool
                             </Link>
                           )}
                         </div>

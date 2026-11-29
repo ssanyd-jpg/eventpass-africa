@@ -82,7 +82,7 @@ export default function FindMyTicketPage() {
               className="input !h-14 !text-lg"
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
-              placeholder="07XX XXX XXX or you@example.com"
+              placeholder="07XX XXX XXX or email"
             />
           </div>
           <button type="submit" disabled={submitting || !identifier.trim()} className="btn-primary !h-14 w-full !text-lg">

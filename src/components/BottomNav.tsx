@@ -42,7 +42,12 @@ export default function BottomNav() {
     setSheetOpen(false);
   }, [pathname]);
 
-  if (!pathname || isHidden(pathname)) return null;
+  // A platform ADMIN with no organizationId (see Navbar.tsx's own
+  // isPureAdmin) isn't an attendee — My Tickets/My Wallets have no meaning
+  // for that account, so it gets no bottom bar at all, same as the
+  // HIDDEN_PREFIXES routes above.
+  const isPureAdmin = user?.role === "ADMIN" && !user?.organizationId;
+  if (!pathname || isHidden(pathname) || isPureAdmin) return null;
 
   return (
     <>

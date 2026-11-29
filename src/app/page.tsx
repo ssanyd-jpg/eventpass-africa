@@ -266,7 +266,12 @@ export default async function HomePage() {
         <section className="mb-14">
           <h2 className="mb-1 font-display text-xl font-bold sm:text-2xl">From stadiums to start lines.</h2>
           <p className="mb-6 text-sm text-muted">One platform that adapts to the event you&apos;re running.</p>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+          {/* pr-* reserves clearance for ChatWidget's fixed bottom-right
+              bubble (h-14 + right-4 ≈ 72px) — without it, whichever card
+              ends up in the rightmost column here sits directly under the
+              bubble at some scroll position, on both mobile's 2-col and
+              desktop's 5-col layout. */}
+          <div className="grid grid-cols-2 gap-4 pr-14 sm:grid-cols-3 sm:pr-16 lg:grid-cols-5 lg:pr-20">
             {EVENT_TYPES.map((type) => (
               <div key={type.title} className="card p-5">
                 <span className="text-2xl">{type.emoji}</span>
