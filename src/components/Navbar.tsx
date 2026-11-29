@@ -178,15 +178,20 @@ export default function Navbar() {
   // moment, whereas briefly over-showing it to a true attendee reintroduces
   // the exact confusion this is meant to fix.
   const eventCount = useLiveQuery(
-    () => (user ? db.events.where("organizationId").equals(user.organizationId).count() : Promise.resolve(0)),
+    () => (user?.organizationId ? db.events.where("organizationId").equals(user.organizationId).count() : Promise.resolve(0)),
     [user?.organizationId]
   );
   const hasEvents = (eventCount ?? 0) > 0;
+  // A platform ADMIN with no organizationId at all (see dashboard/page.tsx's
+  // own organizationId guard for the full reasoning) isn't an organiser or
+  // an attendee — it's a distinct, org-less account type that just needs
+  // Browse + its own admin tools, never the organiser/attendee nav below.
+  const isPureAdmin = user?.role === "ADMIN" && !user?.organizationId;
   // An organiser-flagged account: not gate crew, not flagged as an attendee
   // org — regardless of whether they've created an event yet. This (not
   // isOrganiser below) is what must gate every "Dashboard" appearance in
   // this nav; a true attendee (isAttendeeOrg: true) must never match it.
-  const isOrganiserAccount = !isGateCrew && !user?.isAttendeeOrg;
+  const isOrganiserAccount = !isGateCrew && !isPureAdmin && !user?.isAttendeeOrg;
   // A real organiser: an organiser-flagged account whose org has at least
   // one event. A brand-new organiser-path signup who hasn't created their
   // first event yet is isOrganiserAccount but not yet isOrganiser — they
@@ -250,53 +255,65 @@ export default function Navbar() {
 
           {user && !isGateCrew && (
             <>
-              {isOrganiser ? (
-                <DesktopDropdown label={t("nav.dashboard")} active={pathname?.startsWith("/dashboard") ?? false}>
-                  <DropdownLink href="/dashboard">{t("nav.dashboard")}</DropdownLink>
-                  <DropdownLink href="/dashboard/analytics">{t("nav.analytics")}</DropdownLink>
-                  <DropdownLink href="/dashboard/customers">{t("nav.customers")}</DropdownLink>
-                  <DropdownLink href="/dashboard/support">{t("nav.supportInbox")}</DropdownLink>
-                  <DropdownLink href="/dashboard/withdrawals">{t("nav.withdrawals")}</DropdownLink>
-                  <DropdownLink href="/dashboard/payments">{t("nav.payments")}</DropdownLink>
-                  <DropdownLink href="/dashboard/settlements">{t("nav.settlements")}</DropdownLink>
-                  <DropdownLink href="/dashboard/season-passes">{t("nav.seasonPasses")}</DropdownLink>
-                  <DropdownLink href="/dashboard/ads">{t("nav.ads")}</DropdownLink>
-                  {user.organizationRole === "OWNER" && (
-                    <>
-                      <MenuDivider />
-                      <DropdownLink href="/dashboard/team">{t("nav.team")}</DropdownLink>
-                      <DropdownLink href="/dashboard/audit">{t("nav.auditLog")}</DropdownLink>
-                      <DropdownLink href="/dashboard/devices">{t("nav.devices")}</DropdownLink>
-                    </>
-                  )}
-                  {user.role === "ADMIN" && (
-                    <>
-                      <MenuDivider />
-                      <DropdownLink href="/admin">{t("nav.admin")}</DropdownLink>
-                    </>
-                  )}
-                </DesktopDropdown>
-              ) : isOrganiserAccount ? (
-                // An organiser-flagged account with no events of their own
-                // yet — still a plain Dashboard link, never a dead end on
-                // the day they decide to create their first event. A true
-                // attendee (isAttendeeOrg: true) never matches this branch.
-                <NavLink href="/dashboard" chrome>{t("nav.dashboard")}</NavLink>
-              ) : null}
-
-              <NavLink href="/account/tickets" chrome>{t("nav.myTickets")}</NavLink>
-
-              {isOrganiser ? (
-                <DesktopDropdown label={t("nav.more")} active={["/account/wallet", "/account/groups", "/account/rewards"].some((p) => pathname?.startsWith(p))}>
-                  <DropdownLink href="/account/wallet">{t("nav.myWallets")}</DropdownLink>
-                  <DropdownLink href="/account/groups">{t("nav.myGroups")}</DropdownLink>
-                  <DropdownLink href="/account/rewards">{t("nav.myRewards")}</DropdownLink>
-                </DesktopDropdown>
+              {isPureAdmin ? (
+                // A platform ADMIN with no organizationId isn't an organiser
+                // or an attendee — it has no tickets/wallets/groups/rewards
+                // of its own, so none of the organiser-or-attendee nav below
+                // applies. Just its own tools, plus the generic Account
+                // dropdown further down (settings/sessions are still real
+                // for this account).
+                <NavLink href="/admin" chrome>{t("nav.admin")}</NavLink>
               ) : (
                 <>
-                  <NavLink href="/account/wallet" chrome>{t("nav.myWallets")}</NavLink>
-                  <NavLink href="/account/groups" chrome>{t("nav.myGroups")}</NavLink>
-                  <NavLink href="/account/rewards" chrome>{t("nav.myRewards")}</NavLink>
+                  {isOrganiser ? (
+                    <DesktopDropdown label={t("nav.dashboard")} active={pathname?.startsWith("/dashboard") ?? false}>
+                      <DropdownLink href="/dashboard">{t("nav.dashboard")}</DropdownLink>
+                      <DropdownLink href="/dashboard/analytics">{t("nav.analytics")}</DropdownLink>
+                      <DropdownLink href="/dashboard/customers">{t("nav.customers")}</DropdownLink>
+                      <DropdownLink href="/dashboard/support">{t("nav.supportInbox")}</DropdownLink>
+                      <DropdownLink href="/dashboard/withdrawals">{t("nav.withdrawals")}</DropdownLink>
+                      <DropdownLink href="/dashboard/payments">{t("nav.payments")}</DropdownLink>
+                      <DropdownLink href="/dashboard/settlements">{t("nav.settlements")}</DropdownLink>
+                      <DropdownLink href="/dashboard/season-passes">{t("nav.seasonPasses")}</DropdownLink>
+                      <DropdownLink href="/dashboard/ads">{t("nav.ads")}</DropdownLink>
+                      {user.organizationRole === "OWNER" && (
+                        <>
+                          <MenuDivider />
+                          <DropdownLink href="/dashboard/team">{t("nav.team")}</DropdownLink>
+                          <DropdownLink href="/dashboard/audit">{t("nav.auditLog")}</DropdownLink>
+                          <DropdownLink href="/dashboard/devices">{t("nav.devices")}</DropdownLink>
+                        </>
+                      )}
+                      {user.role === "ADMIN" && (
+                        <>
+                          <MenuDivider />
+                          <DropdownLink href="/admin">{t("nav.admin")}</DropdownLink>
+                        </>
+                      )}
+                    </DesktopDropdown>
+                  ) : isOrganiserAccount ? (
+                    // An organiser-flagged account with no events of their own
+                    // yet — still a plain Dashboard link, never a dead end on
+                    // the day they decide to create their first event. A true
+                    // attendee (isAttendeeOrg: true) never matches this branch.
+                    <NavLink href="/dashboard" chrome>{t("nav.dashboard")}</NavLink>
+                  ) : null}
+
+                  <NavLink href="/account/tickets" chrome>{t("nav.myTickets")}</NavLink>
+
+                  {isOrganiser ? (
+                    <DesktopDropdown label={t("nav.more")} active={["/account/wallet", "/account/groups", "/account/rewards"].some((p) => pathname?.startsWith(p))}>
+                      <DropdownLink href="/account/wallet">{t("nav.myWallets")}</DropdownLink>
+                      <DropdownLink href="/account/groups">{t("nav.myGroups")}</DropdownLink>
+                      <DropdownLink href="/account/rewards">{t("nav.myRewards")}</DropdownLink>
+                    </DesktopDropdown>
+                  ) : (
+                    <>
+                      <NavLink href="/account/wallet" chrome>{t("nav.myWallets")}</NavLink>
+                      <NavLink href="/account/groups" chrome>{t("nav.myGroups")}</NavLink>
+                      <NavLink href="/account/rewards" chrome>{t("nav.myRewards")}</NavLink>
+                    </>
+                  )}
                 </>
               )}
 
@@ -362,6 +379,7 @@ export default function Navbar() {
           </>
         )}
 
+        {user && isPureAdmin && <NavLink href="/admin" chrome>{t("nav.admin")}</NavLink>}
         {user && isOrganiserAccount && <NavLink href="/dashboard" chrome>{t("nav.dashboard")}</NavLink>}
         {user && !isGateCrew && (
           <div ref={menuRef} className="relative ml-auto">
@@ -380,10 +398,14 @@ export default function Navbar() {
             </button>
             {menuOpen && (
               <div className="absolute right-0 top-full z-50 mt-2 max-h-[70vh] w-64 overflow-y-auto rounded-xl border border-border bg-surface p-2 shadow-lg shadow-black/30">
-                <MobileMenuLink href="/account/tickets" onClick={closeMenu}>{t("nav.myTickets")}</MobileMenuLink>
-                <MobileMenuLink href="/account/wallet" onClick={closeMenu}>{t("nav.myWallets")}</MobileMenuLink>
-                <MobileMenuLink href="/account/groups" onClick={closeMenu}>{t("nav.myGroups")}</MobileMenuLink>
-                <MobileMenuLink href="/account/rewards" onClick={closeMenu}>{t("nav.myRewards")}</MobileMenuLink>
+                {!isPureAdmin && (
+                  <>
+                    <MobileMenuLink href="/account/tickets" onClick={closeMenu}>{t("nav.myTickets")}</MobileMenuLink>
+                    <MobileMenuLink href="/account/wallet" onClick={closeMenu}>{t("nav.myWallets")}</MobileMenuLink>
+                    <MobileMenuLink href="/account/groups" onClick={closeMenu}>{t("nav.myGroups")}</MobileMenuLink>
+                    <MobileMenuLink href="/account/rewards" onClick={closeMenu}>{t("nav.myRewards")}</MobileMenuLink>
+                  </>
+                )}
                 <MobileMenuLink href="/account/sessions" onClick={closeMenu}>{t("nav.sessions")}</MobileMenuLink>
                 <MobileMenuLink href="/account/loyalty" onClick={closeMenu}>{t("nav.myStatus")}</MobileMenuLink>
                 <MobileMenuLink href="/account/support" onClick={closeMenu}>{t("nav.support")}</MobileMenuLink>
