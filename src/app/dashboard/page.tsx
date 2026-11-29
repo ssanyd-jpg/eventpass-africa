@@ -37,7 +37,11 @@ export default function DashboardPage() {
   const router = useRouter();
 
   const events = useLiveQuery(async () => {
-    if (!user) return [];
+    // A platform ADMIN session has no organizationId at all (it isn't tied
+    // to one organisation) — Dexie's .equals() throws on an undefined key,
+    // so this must bail out the same way the !user case does rather than
+    // ever reach the query.
+    if (!user || !user.organizationId) return [];
     const all = await db.events.where("organizationId").equals(user.organizationId).toArray();
     return all.sort((a, b) => (a.startsAt > b.startsAt ? 1 : -1));
   }, [user?.id]);
@@ -67,7 +71,7 @@ export default function DashboardPage() {
   }, [wallets]);
 
   const payoutAccounts = useLiveQuery(async () => {
-    if (!user) return [];
+    if (!user || !user.organizationId) return [];
     return db.mobileMoneyAccounts.where("organizationId").equals(user.organizationId).toArray();
   }, [user?.organizationId]);
 
@@ -127,6 +131,7 @@ export default function DashboardPage() {
 
   if (!user) return null;
   if (user.isAttendeeOrg) return <OrganiserOnlyMessage />;
+  if (!user.organizationId) return <OrganiserOnlyMessage isAdmin={user.role === "ADMIN"} />;
 
   const isGateCrew = user.organizationRole === "GATE_CREW";
   const loading = events === undefined || orders === undefined;
