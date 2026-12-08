@@ -3443,6 +3443,7 @@ describe("handleReplaceCredential", () => {
 
     const result: any = await handleReplaceCredential(organizer.id, organizationId, {
       clientId: uniqueClientId(),
+      eventId: event.id,
       oldNfcUid: oldUid,
       newNfcUid: newUid,
       reason: "LOST",
@@ -3475,7 +3476,13 @@ describe("handleReplaceCredential", () => {
     const wallet = await createTestWallet(event.id, attendee.id);
     const oldUid = await activeWristband(organizationId, wallet.id, wallet.code, organizer.id);
     const newUid = uniqueUid();
-    const payload = { clientId: uniqueClientId(), oldNfcUid: oldUid, newNfcUid: newUid, reason: "DAMAGED" };
+    const payload = {
+      clientId: uniqueClientId(),
+      eventId: event.id,
+      oldNfcUid: oldUid,
+      newNfcUid: newUid,
+      reason: "DAMAGED",
+    };
 
     const first: any = await handleReplaceCredential(organizer.id, organizationId, payload);
     const second: any = await handleReplaceCredential(organizer.id, organizationId, payload);
@@ -3501,6 +3508,7 @@ describe("handleReplaceCredential", () => {
 
     const first: any = await handleReplaceCredential(organizer.id, organizationId, {
       clientId: uniqueClientId(),
+      eventId: event.id,
       oldNfcUid: uid1,
       newNfcUid: uid2,
       reason: "LOST",
@@ -3513,6 +3521,7 @@ describe("handleReplaceCredential", () => {
     // now-current credential.
     const second: any = await handleReplaceCredential(organizer.id, organizationId, {
       clientId: uniqueClientId(),
+      eventId: event.id,
       oldNfcUid: uid1,
       newNfcUid: uniqueUid(),
       reason: "LOST",
