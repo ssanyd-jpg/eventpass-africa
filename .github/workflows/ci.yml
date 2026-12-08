@@ -38,6 +38,9 @@ jobs:
       # .env.example.
       NEXTAUTH_SECRET: ci-only-not-a-real-secret
       NEXTAUTH_URL: http://localhost:3000
+      # Enables the rotating-QR tests in sync-handlers.test.ts / ticket-rotation.test.ts
+      # (see .env.example) — any value works, deriveTicketSecret just needs one set.
+      TICKET_QR_ROTATION_SECRET: ci-only-not-a-real-secret
 
     steps:
       - uses: actions/checkout@v4
