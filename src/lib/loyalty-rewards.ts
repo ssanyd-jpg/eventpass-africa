@@ -136,7 +136,9 @@ export async function listRewards(organizationId: string): Promise<RewardListIte
   const rewards = await prisma.loyaltyReward.findMany({
     where: { organizationId },
     include: { event: { select: { title: true } }, ticketType: { select: { name: true } } },
-    orderBy: { createdAt: "desc" },
+    // cuid is lexicographically ordered by creation time, so it breaks ties
+    // when two rewards are created within the same createdAt tick.
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
   return rewards.map((r) => ({
     id: r.id,
