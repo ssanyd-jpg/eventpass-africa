@@ -196,6 +196,9 @@ export const payloadSchemas = {
           exhibitorZone: z.string().max(80).nullable().optional(),
           dimensionsLabel: z.string().max(60).nullable().optional(),
           staffPassesPerSpace: z.number().int().min(0).max(50).optional(),
+          // Fungible wallet credit bundled into this ticket type — see
+          // TicketType.includedCreditCents's schema comment. 0/unset = none.
+          includedCreditCents: z.number().int().min(0).optional(),
         })
       )
       .optional(),
@@ -757,6 +760,9 @@ export function shapeEvent(e: any, organizerName: string, orgDisplayName?: strin
       exhibitorZone: tt.exhibitorZone ?? null,
       dimensionsLabel: tt.dimensionsLabel ?? null,
       staffPassesPerSpace: tt.staffPassesPerSpace ?? 0,
+      // Fungible wallet credit bundled into this ticket type — see
+      // TicketType.includedCreditCents's schema comment.
+      includedCreditCents: tt.includedCreditCents ?? 0,
     })),
     // Public summary shape only (approved vendors, no contact info) — this
     // is the same `events` Dexie table the public pull writes to, so the
@@ -1028,6 +1034,10 @@ export async function handleSellTickets(userId: string, payload: any) {
 
   let oversold = false;
   let totalCents = 0;
+  // Accumulated in the main items loop only — never inside the
+  // EXHIBITOR_STAFF_PASS fan-out below, whose synthetic companion rows never
+  // carry credit. Credited after the order resolves (see below).
+  let totalIncludedCreditCents = 0;
   const ticketTypeUpdates: Array<{ id: string; quantitySold: number }> = [];
   // Ticket types that crossed from "capacity remaining" to "sold out" in
   // this exact sale — collected inside the transaction (where the
@@ -1065,6 +1075,7 @@ export async function handleSellTickets(userId: string, payload: any) {
       ticketTypeUpdates.push({ id: updatedTt.id, quantitySold: updatedTt.quantitySold });
 
       totalCents += unitPriceCents * item.quantity;
+      totalIncludedCreditCents += (tt.includedCreditCents ?? 0) * item.quantity;
       orderItemsData.push({
         ticketTypeId: tt.id,
         quantity: item.quantity,
@@ -1264,6 +1275,16 @@ export async function handleSellTickets(userId: string, payload: any) {
       },
       include: fullOrderInclude,
     });
+
+    if (totalIncludedCreditCents > 0 && (status === "PAID" || status === "NEEDS_REVIEW")) {
+      await creditTicketBundledWallet(tx, {
+        eventId: event.id,
+        ownerUserId: userId,
+        currency: event.currency,
+        orderId: created.id,
+        totalCreditCents: totalIncludedCreditCents,
+      });
+    }
 
     return { order: created, discountRejectReason, sharedWallet: sharedWalletFull };
     // Neon's pooled connection needs `pgbouncer=true` for interactive
@@ -1677,6 +1698,7 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
             exhibitorZone,
             dimensionsLabel: tt.dimensionsLabel != null ? String(tt.dimensionsLabel) : null,
             staffPassesPerSpace,
+            includedCreditCents: Number(tt.includedCreditCents ?? 0),
           },
         });
         if (Array.isArray(tt.pricingTiers)) {
@@ -1724,6 +1746,7 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
               exhibitorZone,
               dimensionsLabel: tt.dimensionsLabel != null ? String(tt.dimensionsLabel) : null,
               staffPassesPerSpace,
+              includedCreditCents: Number(tt.includedCreditCents ?? 0),
             },
           });
           if (Array.isArray(tt.pricingTiers)) {
@@ -2074,6 +2097,22 @@ export async function handleCheckOrderPaymentStatus(payload: any) {
     });
     const fresh = await prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: fullOrderInclude });
     if (res.count > 0) {
+      // Just transitioned PENDING -> PAID by this call (the res.count CAS
+      // above guards against a replayed poll double-crediting) — credit any
+      // bundled ticket credit now, since handleSellTickets skipped it for
+      // this order while it was still PENDING.
+      const totalIncludedCreditCents = sumIncludedCreditCents(fresh.items);
+      if (totalIncludedCreditCents > 0) {
+        await prisma.$transaction((tx) =>
+          creditTicketBundledWallet(tx, {
+            eventId: fresh.event.id,
+            ownerUserId: fresh.userId,
+            currency: fresh.currency,
+            orderId: fresh.id,
+            totalCreditCents: totalIncludedCreditCents,
+          }),
+        );
+      }
       // Only just transitioned to PAID by this call — fire the confirmation
       // that handleSellTickets deferred for a still-PENDING order.
       const buyer = await prisma.user.findUnique({ where: { id: fresh.userId }, select: { email: true, name: true, phone: true } });
@@ -2280,6 +2319,20 @@ export async function handleMarkOrderPaid(userId: string, organizationId: string
   const fresh = await prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: fullOrderInclude });
 
   if (res.count > 0) {
+    // Same CAS-guarded bundled-credit crediting as
+    // handleCheckOrderPaymentStatus's own PAID branch.
+    const totalIncludedCreditCents = sumIncludedCreditCents(fresh.items);
+    if (totalIncludedCreditCents > 0) {
+      await prisma.$transaction((tx) =>
+        creditTicketBundledWallet(tx, {
+          eventId: fresh.event.id,
+          ownerUserId: fresh.userId,
+          currency: fresh.currency,
+          orderId: fresh.id,
+          totalCreditCents: totalIncludedCreditCents,
+        }),
+      );
+    }
     // Only just transitioned to PAID by this call — same deferred
     // confirmation handleCheckOrderPaymentStatus's own PAID branch sends.
     const buyer = await prisma.user.findUnique({ where: { id: fresh.userId }, select: { email: true, name: true, phone: true } });
@@ -2687,6 +2740,7 @@ export function shapeWalletTransaction(t: any) {
     item: t.item ?? null,
     spentByTicketId: t.spentByTicketId ?? null,
     spentByMemberName: t.spentByMemberName ?? null,
+    sourceOrderId: t.sourceOrderId ?? null,
     vendorId: t.vendorId,
     vendorName: t.vendor?.name ?? null,
     sponsorId: t.sponsorId,
@@ -2696,6 +2750,45 @@ export function shapeWalletTransaction(t: any) {
     createdAt: t.createdAt.toISOString(),
     updatedAt: t.updatedAt.toISOString(),
   };
+}
+
+// Σ (ticketType.includedCreditCents ?? 0) * quantity over an order's items
+// — used by all three sites below to compute how much fungible credit a
+// just-confirmed order bundles. Takes the already-resolved ticketType per
+// item (never re-queries) so callers can feed it either the in-transaction
+// items loop's own `tt` or fullOrderInclude's `items[].ticketType`.
+function sumIncludedCreditCents(items: Array<{ ticketType?: { includedCreditCents?: number | null } | null; quantity: number }>): number {
+  return items.reduce((sum, item) => sum + (item.ticketType?.includedCreditCents ?? 0) * item.quantity, 0);
+}
+
+// Credits a buyer's event wallet with a confirmed order's bundled ticket
+// credit. Finds-or-creates the wallet by (eventId, ownerUserId) — the same
+// shape as the group-checkout find-or-create above, so a group buyer's
+// shared wallet (if just created) is the same row this finds, never a
+// second wallet. Caller must only call this once totalCreditCents > 0 and
+// the order's status is a confirmed PAID/NEEDS_REVIEW — never PENDING (see
+// TICKET_CREDIT's schema comment for why).
+async function creditTicketBundledWallet(
+  tx: any,
+  params: { eventId: string; ownerUserId: string; currency: string; orderId: string; totalCreditCents: number },
+) {
+  const { eventId, ownerUserId, currency, orderId, totalCreditCents } = params;
+  let wallet = await tx.wallet.findUnique({ where: { eventId_ownerUserId: { eventId, ownerUserId } } });
+  if (!wallet) {
+    wallet = await tx.wallet.create({ data: { code: generateTicketCode(), eventId, ownerUserId, currency } });
+  }
+  await tx.wallet.update({ where: { id: wallet.id }, data: { balanceCents: { increment: totalCreditCents } } });
+  await tx.walletTransaction.create({
+    data: {
+      type: "TICKET_CREDIT",
+      status: "COMPLETED",
+      amountCents: totalCreditCents,
+      currency,
+      walletId: wallet.id,
+      sourceOrderId: orderId,
+      providerMessage: "Ticket-bundled credit",
+    },
+  });
 }
 
 const walletInclude = {

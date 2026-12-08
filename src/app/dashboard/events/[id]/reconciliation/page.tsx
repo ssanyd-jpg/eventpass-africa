@@ -40,6 +40,7 @@ interface ReconciliationPayload {
     cashTicketRevenueCents: number;
     unspentWalletBalanceCents: number;
     vendorSalesCents: number;
+    ticketCreditIssuedCents: number;
     netBreakageCents: number;
   };
   operators: OperatorRow[];
@@ -175,6 +176,11 @@ export default function ReconciliationPage() {
         <SummaryCard label="Unspent wallet balance" value={formatCents(summary.unspentWalletBalanceCents, c)} />
         <SummaryCard label="Vendor sales" value={formatCents(summary.vendorSalesCents, c)} />
         <SummaryCard
+          label="Ticket-bundled credit issued"
+          value={formatCents(summary.ticketCreditIssuedCents, c)}
+          caption="Forward liability — credit loaded into wallets, not a redemption figure"
+        />
+        <SummaryCard
           label="Net breakage (unspent > 90 days)"
           value={formatCents(summary.netBreakageCents, c)}
           flag={summary.netBreakageCents > 0}
@@ -259,11 +265,12 @@ export default function ReconciliationPage() {
   );
 }
 
-function SummaryCard({ label, value, flag }: { label: string; value: string; flag?: boolean }) {
+function SummaryCard({ label, value, flag, caption }: { label: string; value: string; flag?: boolean; caption?: string }) {
   return (
     <div className={`card p-5 ${flag ? "border-warn/40 bg-warn/5" : ""}`}>
       <p className="text-xs uppercase tracking-wide text-muted">{label}</p>
       <p className="mt-1 text-xl font-bold tabular-nums">{value}</p>
+      {caption && <p className="mt-1 text-xs text-muted">{caption}</p>}
     </div>
   );
 }

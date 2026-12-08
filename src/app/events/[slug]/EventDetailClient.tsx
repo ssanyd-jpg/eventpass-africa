@@ -581,6 +581,11 @@ function EventDetailContent() {
                             )}
                           </div>
                           <p className="text-sm text-muted">{formatCents(currentPriceCents, event.currency)}</p>
+                          {!!tt.includedCreditCents && (
+                            <p className="text-xs text-ok">
+                              Includes {formatCents(tt.includedCreditCents, event.currency)} cashless credit
+                            </p>
+                          )}
                           {nextTier && (
                             <p className="text-xs text-accent-hover">
                               Price increases to {formatCents(nextTier.priceCents, event.currency)} after{" "}
@@ -709,6 +714,11 @@ function EventDetailContent() {
                                       )}
                                     </div>
                                     <p className="text-sm text-muted">{formatCents(tt.priceCents, event.currency)}</p>
+                                    {!!tt.includedCreditCents && (
+                                      <p className="text-xs text-ok">
+                                        Includes {formatCents(tt.includedCreditCents, event.currency)} cashless credit
+                                      </p>
+                                    )}
                                     {!isSoldOut && (
                                       <p className="text-xs text-muted">{t("event.leftSuffix", { count: remaining })}</p>
                                     )}

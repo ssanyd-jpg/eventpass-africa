@@ -34,6 +34,7 @@ const TYPE_LABEL: Record<string, string> = {
   WITHDRAWAL: "Withdrawal",
   CARRY_OVER: "Carry-over",
   LOYALTY_CREDIT: "Loyalty reward",
+  TICKET_CREDIT: "Ticket bonus credit",
   TRANSFER_OUT: "Sent",
   TRANSFER_IN: "Received",
 };
@@ -221,6 +222,7 @@ export default function WalletDetailPage() {
       item: null,
       spentByTicketId: null,
       spentByMemberName: null,
+      sourceOrderId: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       syncStatus: "pending",
@@ -289,6 +291,7 @@ export default function WalletDetailPage() {
       item: null,
       spentByTicketId: null,
       spentByMemberName: null,
+      sourceOrderId: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       syncStatus: "pending",
@@ -526,7 +529,7 @@ export default function WalletDetailPage() {
                     {/* CARRY_OVER is the one signed type — a credit on the
                         new wallet, a debit on the old one (see the
                         WalletTransaction note in prisma/schema.prisma). */}
-                    {t.type === "TOPUP" || t.type === "LOYALTY_CREDIT" || t.type === "TRANSFER_IN" || (t.type === "CARRY_OVER" && t.amountCents > 0) ? "+" : "-"}
+                    {t.type === "TOPUP" || t.type === "LOYALTY_CREDIT" || t.type === "TICKET_CREDIT" || t.type === "TRANSFER_IN" || (t.type === "CARRY_OVER" && t.amountCents > 0) ? "+" : "-"}
                     {formatCents(Math.abs(t.amountCents), t.currency)}
                   </p>
                 )}

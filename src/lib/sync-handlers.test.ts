@@ -1389,6 +1389,168 @@ describe("handleMarkOrderPaid", () => {
   });
 });
 
+describe("TICKET_CREDIT — ticket-bundled wallet credit", () => {
+  it("credits the buyer's event wallet for an instant-PAID purchase, creating the wallet if needed", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 200000, quantityTotal: 10, includedCreditCents: 15000 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "credit-instant-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["CREDIT-00001"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(15000);
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+    expect(txs[0].amountCents).toBe(15000);
+    expect(txs[0].sourceOrderId).toBe(result.order.id);
+  });
+
+  it("creates no wallet at all for an ordinary ticket type with no bundled credit", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 200000, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "credit-none-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["CREDIT-00002"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    const wallet = await prisma.wallet.findUnique({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet).toBeNull();
+  });
+
+  it("credits only once a PENDING order resolves PAID via handleCheckOrderPaymentStatus, not at order creation", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PENDING", reference: `AP-CREDIT-${Date.now()}-${Math.random()}` });
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10, includedCreditCents: 5000 }]);
+    const tt = event.ticketTypes[0];
+
+    const sale = await handleSellTickets(buyer.id, {
+      clientId: `credit-pending-${Date.now()}`,
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CREDIT-PEND-${Date.now()}`] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
+    expect(sale.order.status).toBe("PENDING");
+
+    const walletBeforeConfirm = await prisma.wallet.findUnique({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(walletBeforeConfirm).toBeNull();
+
+    mockVerifyAirpayOrder.mockResolvedValue({ status: "PAID", reference: "irrelevant" });
+    const result = await handleCheckOrderPaymentStatus({ orderId: sale.order.id });
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(5000);
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+  });
+
+  it("credits only once a PENDING order is marked paid via handleMarkOrderPaid, not at order creation", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PENDING", reference: `AP-CREDIT-MARK-${Date.now()}-${Math.random()}` });
+    const { user: organizer, organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10, includedCreditCents: 7000 }]);
+    const tt = event.ticketTypes[0];
+
+    const sale = await handleSellTickets(buyer.id, {
+      clientId: `credit-markpaid-${Date.now()}`,
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CREDIT-MARK-${Date.now()}`] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
+    expect(sale.order.status).toBe("PENDING");
+
+    const result: any = await handleMarkOrderPaid(organizer.id, organizationId, { orderId: sale.order.id });
+    expect(result.ok).toBe(true);
+    expect(result.order.status).toBe("PAID");
+
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(7000);
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+
+    // Idempotent — marking an already-PAID order paid again must not
+    // double-credit (mirrors handleMarkOrderPaid's own idempotency test).
+    await handleMarkOrderPaid(organizer.id, organizationId, { orderId: sale.order.id });
+    const walletAfter = await prisma.wallet.findUniqueOrThrow({ where: { id: wallet.id } });
+    expect(walletAfter.balanceCents).toBe(7000);
+  });
+
+  it("credits a group checkout's shared wallet, not a second one", async () => {
+    const { organizationId } = await newOrganizer();
+    const lead = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 50000, quantityTotal: 10, includedCreditCents: 2000 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(lead.id, {
+      clientId: "credit-group-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 3, codes: ["CG-1", "CG-2", "CG-3"] }],
+      group: { name: "The Credit Family", memberNames: ["Asha", "Juma", "Fatuma"] },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.sharedWallet) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+
+    const walletCount = await prisma.wallet.count({ where: { eventId: event.id, ownerUserId: lead.id } });
+    expect(walletCount).toBe(1);
+    const wallet = await prisma.wallet.findUniqueOrThrow({ where: { id: result.sharedWallet.id } });
+    expect(wallet.balanceCents).toBe(6000); // 2000 * 3
+  });
+
+  it("multiplies bundled credit by quantity in a single transaction row, not N", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 200000, quantityTotal: 10, includedCreditCents: 15000 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "credit-qty-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 4, codes: ["CQ-1", "CQ-2", "CQ-3", "CQ-4"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(60000); // 15000 * 4
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+    expect(txs[0].amountCents).toBe(60000);
+  });
+});
+
 describe("handleEditEvent — discount codes", () => {
   it("creates a discount code referencing a ticket type by its real id", async () => {
     const { user: organizer, organizationId } = await newOrganizer();

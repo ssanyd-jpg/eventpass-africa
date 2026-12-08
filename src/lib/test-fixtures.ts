@@ -52,6 +52,9 @@ export async function createTestEvent(
     exhibitorZone?: string;
     dimensionsLabel?: string;
     staffPassesPerSpace?: number;
+    // Fungible wallet credit bundled into this ticket type — see
+    // TicketType.includedCreditCents's schema comment.
+    includedCreditCents?: number;
   }> = [{ priceCents: 200000, quantityTotal: 10 }],
   currency = "TZS",
   vendorOptions: { vendorApplicationsOpen?: boolean; vendorStallFeeCents?: number } = {},
@@ -89,6 +92,7 @@ export async function createTestEvent(
           exhibitorZone: tt.exhibitorZone,
           dimensionsLabel: tt.dimensionsLabel,
           staffPassesPerSpace: tt.staffPassesPerSpace ?? 0,
+          includedCreditCents: tt.includedCreditCents ?? 0,
           pricingTiers: tt.pricingTiers
             ? { create: tt.pricingTiers.map((t) => ({ fromQuantity: t.fromQuantity, priceCents: t.priceCents, label: t.label })) }
             : undefined,

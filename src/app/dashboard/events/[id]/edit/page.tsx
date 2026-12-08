@@ -47,6 +47,9 @@ interface DraftTicketType {
   exhibitorZone: string;
   dimensionsLabel: string;
   staffPassesPerSpace: string;
+  // Fungible wallet credit bundled into this ticket type, major-unit string
+  // (same convention as priceMajor). "" = none.
+  includedCreditMajor: string;
 }
 
 interface DraftQuestion {
@@ -267,6 +270,7 @@ export default function EditEventPage() {
         exhibitorZone: tt.exhibitorZone ?? "",
         dimensionsLabel: tt.dimensionsLabel ?? "",
         staffPassesPerSpace: tt.staffPassesPerSpace ? String(tt.staffPassesPerSpace) : "",
+        includedCreditMajor: tt.includedCreditCents ? String(tt.includedCreditCents / 100) : "",
         pricingTiers: (tt.pricingTiers ?? []).map((pt) => ({
           key: pt.id,
           id: pt.id,
@@ -535,6 +539,7 @@ export default function EditEventPage() {
       exhibitorZone: t.kind === "EXHIBITOR_SPACE" ? t.exhibitorZone.trim() || null : null,
       dimensionsLabel: t.kind === "EXHIBITOR_SPACE" ? t.dimensionsLabel.trim() || null : null,
       staffPassesPerSpace: t.kind === "EXHIBITOR_SPACE" && t.staffPassesPerSpace ? parseInt(t.staffPassesPerSpace, 10) : 0,
+      includedCreditCents: t.includedCreditMajor.trim() ? Math.round(parseFloat(t.includedCreditMajor) * 100) : 0,
     }));
 
     // The server payload keeps `id` genuinely undefined for new ticket
@@ -554,6 +559,7 @@ export default function EditEventPage() {
       exhibitorZone: t.kind === "EXHIBITOR_SPACE" ? t.exhibitorZone.trim() || null : null,
       dimensionsLabel: t.kind === "EXHIBITOR_SPACE" ? t.dimensionsLabel.trim() || null : null,
       staffPassesPerSpace: t.kind === "EXHIBITOR_SPACE" && t.staffPassesPerSpace ? parseInt(t.staffPassesPerSpace, 10) : 0,
+      includedCreditCents: t.includedCreditMajor.trim() ? Math.round(parseFloat(t.includedCreditMajor) * 100) : 0,
     }));
 
     const vendorStallFeeCents = Math.round(parseFloat(vendorStallFeeMajor || "0") * 100);
@@ -858,7 +864,7 @@ export default function EditEventPage() {
                   onClick={() =>
                     setTicketTypes((rows) => [
                       ...rows,
-                      { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "", kind: "GENERAL", exhibitorZone: "", dimensionsLabel: "", staffPassesPerSpace: "" },
+                      { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "", kind: "GENERAL", exhibitorZone: "", dimensionsLabel: "", staffPassesPerSpace: "", includedCreditMajor: "" },
                     ])
                   }
                 >
@@ -870,7 +876,7 @@ export default function EditEventPage() {
                   onClick={() =>
                     setTicketTypes((rows) => [
                       ...rows,
-                      { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "", kind: "EXHIBITOR_SPACE", exhibitorZone: "", dimensionsLabel: "", staffPassesPerSpace: "0" },
+                      { key: crypto.randomUUID(), clientId: newLocalId(), name: "", priceMajor: "", quantity: "", quantitySold: 0, isFastTrack: false, pricingStrategy: "FIXED", pricingTiers: [], physicalCapacity: "", kind: "EXHIBITOR_SPACE", exhibitorZone: "", dimensionsLabel: "", staffPassesPerSpace: "0", includedCreditMajor: "" },
                     ])
                   }
                 >
@@ -968,6 +974,20 @@ export default function EditEventPage() {
                     />
                     <p className="text-xs text-muted">
                       Safe headcount for this zone — leave blank to disable crowd-density alerts.
+                    </p>
+                  </div>
+                  <div className="col-span-2 flex flex-col gap-2 sm:col-span-4 sm:flex-row sm:items-center">
+                    <input
+                      placeholder="Bundled wallet credit"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      className="input sm:max-w-[220px]"
+                      value={t.includedCreditMajor}
+                      onChange={(e) => updateTicketType(t.key, { includedCreditMajor: e.target.value })}
+                    />
+                    <p className="text-xs text-muted">
+                      Cashless credit auto-loaded onto the buyer's wallet with this ticket — leave blank for none.
                     </p>
                   </div>
                   <div className="col-span-2 rounded-lg border border-border p-3 sm:col-span-4">

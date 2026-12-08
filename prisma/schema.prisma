@@ -1249,6 +1249,15 @@ model TicketType {
   // bundled passes. Kept in sync with the companion row's quantityTotal
   // (quantityTotal * staffPassesPerSpace) by handleEditEvent.
   staffPassesPerSpace     Int         @default(0)
+  // Fungible wallet credit bundled into this ticket type, e.g. "VIP ticket
+  // includes 15,000 TZS of cashless credit". Auto-credited to the buyer's
+  // event Wallet once their order resolves PAID/NEEDS_REVIEW (see
+  // handleSellTickets / handleCheckOrderPaymentStatus / handleMarkOrderPaid),
+  // multiplied by quantity purchased. Fungible only — merges into
+  // Wallet.balanceCents indistinguishably from top-ups/LOYALTY_CREDIT/etc;
+  // no per-vendor/per-item earmarking. 0 = no bundled credit (every existing
+  // row, unaffected). Never set on the EXHIBITOR_STAFF_PASS companion row.
+  includedCreditCents     Int         @default(0)
   // Set only on the auto-managed EXHIBITOR_STAFF_PASS companion row,
   // pointing back at the EXHIBITOR_SPACE row it's bundled with. @unique
   // enforces at most one companion per space type.
@@ -1831,13 +1840,14 @@ model Wallet {
 }
 
 // type is TOPUP | SALE | SPONSOR_TAP | WITHDRAWAL | CARRY_OVER |
-// LOYALTY_CREDIT | TRANSFER_OUT | TRANSFER_IN | POOL_REFUND (Session 37 — a
-// peer-to-peer WalletTransfer writes one of each, and the row's `note`
-// holds the OTHER party's first name for the history list). status is
-// PENDING | COMPLETED | FAILED (plain-string convention — see
+// LOYALTY_CREDIT | TICKET_CREDIT | TRANSFER_OUT | TRANSFER_IN | POOL_REFUND
+// (Session 37 — a peer-to-peer WalletTransfer writes one of each, and the
+// row's `note` holds the OTHER party's first name for the history list).
+// status is PENDING | COMPLETED | FAILED (plain-string convention — see
 // MobileMoneyAccount.provider). Only TOPUP/WITHDRAWAL are ever PENDING
 // (waiting on an async mobile-money charge / an organiser payout review);
-// SALE/SPONSOR_TAP/CARRY_OVER/POOL_REFUND always resolve synchronously.
+// SALE/SPONSOR_TAP/CARRY_OVER/POOL_REFUND/TICKET_CREDIT always resolve
+// synchronously.
 //
 // POOL_REFUND (Session 40) credits a contributor's wallet for an event when
 // their TicketPool contribution is refunded (the pool expired or was
@@ -1849,6 +1859,16 @@ model Wallet {
 // transaction a wallet ever has, and the wallet itself may have just been
 // auto-created for this refund (see findOrCreateWalletForRefund) if the
 // contributor never registered one for that event.
+//
+// TICKET_CREDIT credits the buyer's event wallet with the fungible credit
+// bundled into a purchased TicketType (see TicketType.includedCreditCents
+// and creditTicketBundledWallet in src/lib/sync-handlers.ts), once the
+// order resolves PAID/NEEDS_REVIEW. Like POOL_REFUND, this can be the FIRST
+// transaction a wallet ever has — the wallet is auto-created if the buyer
+// has never had one for that event. Once credited it is fully fungible with
+// every other balance source (spendable at any vendor, carries over like
+// any other balance) — sourceOrderId below is for traceability only, not a
+// spend-time restriction.
 //
 // CARRY_OVER (Session 11) is the one type where amountCents is signed: the
 // source wallet's row is negative (balance moved out), the destination
@@ -1908,6 +1928,11 @@ model WalletTransaction {
   // rather than an NFC tap (no specific member's tag was read).
   spentByTicketId   String?
   spentByMemberName String?
+  // TICKET_CREDIT only — the Order whose purchase bundled this credit. A
+  // plain id (not a relation), same discipline as carryOverSourceWalletId:
+  // Order is never deleted, so this stays resolvable without a mandatory
+  // bidirectional relation just for traceability.
+  sourceOrderId     String?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 

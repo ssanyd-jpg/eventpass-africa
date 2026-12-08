@@ -228,6 +228,7 @@ export default function WalletTransferPage() {
       item: null,
       spentByTicketId: null,
       spentByMemberName: null,
+      sourceOrderId: null,
       vendorId: null,
       vendorName: null,
       sponsorId: null,

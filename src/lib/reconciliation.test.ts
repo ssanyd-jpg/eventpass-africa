@@ -143,10 +143,18 @@ describe("getReconciliationData", () => {
   // masking a genuine hang (see vitest.global-setup.ts's own warm-up-query
   // comment, which explains why Neon's compute can add several seconds of
   // cold-start latency to the first real query against it).
-  it("summarises revenue by payment method, wallet balance, vendor sales and breakage", { timeout: 120000 }, async () => {
+  it("summarises revenue by payment method, wallet balance, vendor sales, ticket-bundled credit and breakage", { timeout: 120000 }, async () => {
     const { user: buyer, organizationId } = await newOrganizer();
-    const event = await createTestEvent(organizationId);
+    // A second ticket type bundling wallet credit, bought by a third user —
+    // kept off ticketTypes[0] (which cashSale/the digital sale below use)
+    // and off buyer.id specifically, so the auto-created credit wallet below
+    // never collides with the createTestWallet call further down for buyer.
+    const event = await createTestEvent(organizationId, [
+      { priceCents: 200000, quantityTotal: 10 },
+      { priceCents: 50000, quantityTotal: 10, includedCreditCents: 5000 },
+    ]);
     const operator = await createTestUser();
+    const creditBuyer = await createTestUser();
 
     await cashSale(operator.id, event); // OFFLINE_DEFERRED, 200,000
     // A digital (AIRPAY_ONLINE) sale — mocked provider above resolves it PAID.
@@ -156,6 +164,13 @@ describe("getReconciliationData", () => {
       items: [{ ticketTypeId: event.ticketTypes[0].id, quantity: 1, codes: [uid("code")] }],
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
+    });
+    // Instant-PAID purchase of the credit-bundled ticket type, by a separate
+    // buyer — issues 5,000 of ticket-bundled credit into its own new wallet.
+    await handleSellTickets(creditBuyer.id, {
+      clientId: uid("credit-order"),
+      eventId: event.id,
+      items: [{ ticketTypeId: event.ticketTypes[1].id, quantity: 1, codes: [uid("code")] }],
     });
 
     const wallet = await createTestWallet(event.id, buyer.id, { balanceCents: 30_000 });
@@ -172,10 +187,14 @@ describe("getReconciliationData", () => {
     expect(data).not.toBeNull();
     expect(data!.summary.cashTicketRevenueCents).toBe(200_000);
     expect(data!.summary.digitalTicketRevenueCents).toBe(200_000);
-    expect(data!.summary.totalTicketRevenueCents).toBe(400_000);
-    // wallet started at 30,000, charged 12,000 → 18,000 unspent
-    expect(data!.summary.unspentWalletBalanceCents).toBe(18_000);
+    // Cash (200,000) + digital (200,000) + the credit-bundled purchase (50,000).
+    expect(data!.summary.totalTicketRevenueCents).toBe(450_000);
+    // buyer's wallet started at 30,000, charged 12,000 → 18,000 unspent, plus
+    // creditBuyer's auto-created wallet holding its untouched 5,000 credit.
+    expect(data!.summary.unspentWalletBalanceCents).toBe(23_000);
     expect(data!.summary.vendorSalesCents).toBe(12_000);
+    // The one instant-PAID purchase of the credit-bundled ticket type.
+    expect(data!.summary.ticketCreditIssuedCents).toBe(5_000);
     // wallet was just touched, so nothing is >90 days stale
     expect(data!.summary.netBreakageCents).toBe(0);
   });

@@ -34,6 +34,11 @@ export interface LocalTicketType {
   exhibitorZone?: string | null;
   dimensionsLabel?: string | null;
   staffPassesPerSpace?: number;
+  // Fungible wallet credit bundled into this ticket type — see
+  // TicketType.includedCreditCents's schema comment. Optional because rows
+  // cached before this field existed don't have it; absent means 0 (none),
+  // same convention as staffPassesPerSpace above.
+  includedCreditCents?: number;
 }
 
 export interface LocalEventVendorSummary {
@@ -502,7 +507,7 @@ export interface LocalWalletTransaction {
   id: string;
   clientId?: string | null;
   walletId: string;
-  type: "TOPUP" | "SALE" | "SPONSOR_TAP" | "WITHDRAWAL" | "CARRY_OVER" | "LOYALTY_CREDIT" | "TRANSFER_OUT" | "TRANSFER_IN";
+  type: "TOPUP" | "SALE" | "SPONSOR_TAP" | "WITHDRAWAL" | "CARRY_OVER" | "LOYALTY_CREDIT" | "TICKET_CREDIT" | "TRANSFER_OUT" | "TRANSFER_IN";
   status: "PENDING" | "COMPLETED" | "FAILED";
   amountCents: number | null;
   currency: string;
@@ -524,6 +529,9 @@ export interface LocalWalletTransaction {
   // code/QR scan instead of a tap.
   spentByTicketId: string | null;
   spentByMemberName: string | null;
+  // TICKET_CREDIT only — the Order whose purchase bundled this credit, see
+  // WalletTransaction.sourceOrderId in prisma/schema.prisma.
+  sourceOrderId: string | null;
   vendorId: string | null;
   vendorName: string | null;
   sponsorId: string | null;
