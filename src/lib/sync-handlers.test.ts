@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { prisma } from "@/lib/prisma";
 import { formatCents } from "@/lib/format";
+import { normalizeTanzaniaPhone } from "@/lib/sms";
 import {
   createTestEvent,
   createTestUser,
@@ -35,9 +36,12 @@ import {
   handleChargeWallet,
   handleSplitPayment,
   payloadSchemas,
+  shapeEvent,
 } from "@/lib/sync-handlers";
 import { isOpAllowedForRole } from "@/lib/access-control";
 import { summarizeWalletActivity, spendByVendor } from "@/lib/analytics";
+import { POST as registerPOST } from "@/app/api/register/route";
+import { deriveTicketSecret, currentRotatingProof } from "@/lib/ticket-rotation";
 
 // No real Airpay credentials exist in the test environment, so
 // getActivePaymentProvider() always resolves to simulatedProvider (instant
@@ -86,9 +90,13 @@ afterEach(async () => {
 
 // Every "organizer" in these tests needs a real Organization + OWNER
 // membership behind them now that Event/Vendor ownership checks compare
-// organizationId, not a User id directly.
-async function newOrganizer() {
+// organizationId, not a User id directly. Optional phone — same opt-in
+// pattern as crowd-density.test.ts's own newOrganizer helper — since most
+// existing callers don't need one and createTestUser itself has no phone
+// field to set it through.
+async function newOrganizer(phone?: string) {
   const user = await createTestUser();
+  if (phone) await prisma.user.update({ where: { id: user.id }, data: { phone } });
   const organization = await createTestOrganization();
   await addMembership(organization.id, user.id, "OWNER");
   return { user, organizationId: organization.id };
@@ -109,6 +117,7 @@ describe("handleSellTickets", () => {
 
     expect(result.ok).toBe(true);
     expect(result.oversold).toBe(false);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PAID");
     expect(result.order.totalCents).toBe(400000);
     expect(result.order.tickets.map((t: any) => t.code).sort()).toEqual(["AAAAA-11111", "BBBBB-22222"]);
@@ -129,6 +138,7 @@ describe("handleSellTickets", () => {
       items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["MYCODE-99999"] }],
     });
 
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.tickets[0].code).toBe("MYCODE-99999");
     const stored = await prisma.ticket.findUnique({ where: { code: "MYCODE-99999" } });
     expect(stored).not.toBeNull();
@@ -148,6 +158,7 @@ describe("handleSellTickets", () => {
 
     expect(result.ok).toBe(true);
     expect(result.oversold).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("NEEDS_REVIEW");
   });
 
@@ -166,6 +177,8 @@ describe("handleSellTickets", () => {
     const first = await handleSellTickets(buyer.id, payload);
     const second = await handleSellTickets(buyer.id, payload);
 
+    if (!first.order) throw new Error(`unexpected failure: ${JSON.stringify(first)}`);
+    if (!second.order) throw new Error(`unexpected failure: ${JSON.stringify(second)}`);
     expect(first.order.id).toBe(second.order.id);
     const updatedTt = await prisma.ticketType.findUniqueOrThrow({ where: { id: tt.id } });
     expect(updatedTt.quantitySold).toBe(1); // not 2
@@ -197,6 +210,7 @@ describe("handleSellTickets", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.answers).toEqual([
       { questionId: question.id, questionLabel: "Dietary requirements?", value: "Vegetarian" },
     ]);
@@ -220,6 +234,7 @@ describe("handleSellTickets", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.answers).toEqual([]);
   });
 
@@ -257,8 +272,135 @@ describe("handleSellTickets", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.waiverText).toBe("I agree to the terms.");
     expect(result.order.waiverAcceptedAt).not.toBeNull();
+  });
+});
+
+describe("handleSellTickets — exhibitor space booking (Session 41)", () => {
+  // Builds a space + its companion staff-pass type exactly the way
+  // createTestEvent's own exhibitor fixture wiring does, with an explicit
+  // exhibitorZone for the shapeEvent test below.
+  async function spaceEvent(staffPassesPerSpace: number, quantityTotal = 5) {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(
+      organizationId,
+      [{ priceCents: 500000, quantityTotal, kind: "EXHIBITOR_SPACE", exhibitorZone: "Food & Culinary Village", staffPassesPerSpace }],
+      "TZS",
+      {},
+      null,
+      { exhibitorBookingEnabled: true }
+    );
+    const space = event.ticketTypes[0];
+    const companion = await prisma.ticketType.findUniqueOrThrow({ where: { parentSpaceTicketTypeId: space.id } });
+    return { organizationId, buyer, event, space, companion };
+  }
+
+  it("auto-issues bundled staff-pass tickets and increments both ticket types' quantitySold", async () => {
+    const { buyer, event, space, companion } = await spaceEvent(4);
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "exhibitor-fanout",
+      eventId: event.id,
+      items: [{ ticketTypeId: space.id, quantity: 2, codes: ["SPACE-0001", "SPACE-0002"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.oversold).toBe(false);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+
+    const spaceTickets = result.order.tickets.filter((t: any) => t.ticketTypeId === space.id);
+    const passTickets = result.order.tickets.filter((t: any) => t.ticketTypeId === companion.id);
+    expect(spaceTickets).toHaveLength(2);
+    expect(passTickets).toHaveLength(8); // 4 passes * 2 spaces
+
+    const updatedSpace = await prisma.ticketType.findUniqueOrThrow({ where: { id: space.id } });
+    const updatedCompanion = await prisma.ticketType.findUniqueOrThrow({ where: { id: companion.id } });
+    expect(updatedSpace.quantitySold).toBe(2);
+    expect(updatedCompanion.quantitySold).toBe(8);
+  });
+
+  it("flags NEEDS_REVIEW when the bundled staff passes would oversell the companion type", async () => {
+    // Companion quantityTotal is quantityTotal(5) * staffPassesPerSpace(1) = 5
+    // — buying 6 spaces oversells the companion even though the space type
+    // itself (quantityTotal 5) is also oversold by this same purchase.
+    const { buyer, event, space } = await spaceEvent(1, 5);
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "exhibitor-oversell",
+      eventId: event.id,
+      items: [{ ticketTypeId: space.id, quantity: 6 }],
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.oversold).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("NEEDS_REVIEW");
+  });
+
+  it("rejects a cart mixing an exhibitor space with a general ticket type", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [
+      { priceCents: 500000, quantityTotal: 5, kind: "EXHIBITOR_SPACE", staffPassesPerSpace: 0 },
+      { priceCents: 100000, quantityTotal: 10, kind: "GENERAL" },
+    ]);
+    const [space, general] = event.ticketTypes;
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "exhibitor-mixed-cart",
+      eventId: event.id,
+      items: [
+        { ticketTypeId: space.id, quantity: 1 },
+        { ticketTypeId: general.id, quantity: 1 },
+      ],
+    });
+
+    expect(result.ok).toBe(false);
+    expect((result as any).reason).toBe("MIXED_CART_NOT_SUPPORTED");
+    const order = await prisma.order.findUnique({ where: { clientId: "exhibitor-mixed-cart" } });
+    expect(order).toBeNull();
+  });
+
+  it("rejects a booking made after the exhibitor booking cutoff has passed", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(
+      organizationId,
+      [{ priceCents: 500000, quantityTotal: 5, kind: "EXHIBITOR_SPACE" }],
+      "TZS",
+      {},
+      null,
+      { exhibitorBookingEnabled: true, exhibitorBookingCutoffHours: 9999 } // startsAt is only ~24h out in the fixture
+    );
+    const space = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "exhibitor-cutoff",
+      eventId: event.id,
+      items: [{ ticketTypeId: space.id, quantity: 1 }],
+    });
+
+    expect(result.ok).toBe(false);
+    expect((result as any).reason).toBe("EXHIBITOR_BOOKING_CLOSED");
+    const updatedTt = await prisma.ticketType.findUniqueOrThrow({ where: { id: space.id } });
+    expect(updatedTt.quantitySold).toBe(0);
+  });
+
+  it("never exposes the staff-pass companion ticket type on the public shaped event", async () => {
+    const { event, companion } = await spaceEvent(2);
+
+    const fresh = await prisma.event.findUniqueOrThrow({
+      where: { id: event.id },
+      include: { ticketTypes: { include: { pricingTiers: true } } },
+    });
+    const shaped = shapeEvent(fresh, "Test Organizer");
+
+    expect(shaped.ticketTypes.some((tt: any) => tt.id === companion.id)).toBe(false);
+    expect(shaped.exhibitorBookingEnabled).toBe(true);
   });
 });
 
@@ -277,6 +419,8 @@ describe("handleSellTickets — group checkout (Session 13)", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    if (!result.sharedWallet) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.sharedWallet).toBeTruthy();
     expect(result.sharedWallet.ownerUserId).toBe(lead.id);
     expect(result.sharedWallet.isGroupWallet).toBe(true);
@@ -314,6 +458,8 @@ describe("handleSellTickets — group checkout (Session 13)", () => {
       group: { name: "Team Alpha", memberNames: ["Baraka"] },
     });
 
+    if (!first.sharedWallet) throw new Error(`unexpected failure: ${JSON.stringify(first)}`);
+    if (!second.sharedWallet) throw new Error(`unexpected failure: ${JSON.stringify(second)}`);
     expect(second.sharedWallet.id).toBe(first.sharedWallet.id);
     const groupCount = await prisma.ticketGroup.count({ where: { sharedWalletId: first.sharedWallet.id } });
     expect(groupCount).toBe(1);
@@ -339,6 +485,7 @@ describe("handleSellTickets — discount codes", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     // 2 * 100000 = 200000 list price, 10% off = 20000 discount
     expect(result.order.discountCents).toBe(20000);
     expect(result.order.totalCents).toBe(180000);
@@ -365,6 +512,7 @@ describe("handleSellTickets — discount codes", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.discountCents).toBe(5000); // clamped to the line total
     expect(result.order.totalCents).toBe(0);
   });
@@ -387,6 +535,7 @@ describe("handleSellTickets — discount codes", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.discountCents).toBe(0);
     expect(result.order.totalCents).toBe(100000);
     expect(result.order.discountRejectReason).toBe("DISCOUNT_NOT_APPLICABLE");
@@ -406,6 +555,7 @@ describe("handleSellTickets — discount codes", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.totalCents).toBe(100000);
     expect(result.order.discountRejectReason).toBe("DISCOUNT_NOT_FOUND");
   });
@@ -424,6 +574,7 @@ describe("handleSellTickets — discount codes", () => {
       discountCode: "OFFCODE",
     });
 
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.discountRejectReason).toBe("DISCOUNT_INACTIVE");
     expect(result.order.totalCents).toBe(100000);
   });
@@ -442,6 +593,7 @@ describe("handleSellTickets — discount codes", () => {
       discountCode: "EXPIRED",
     });
 
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.discountRejectReason).toBe("DISCOUNT_EXPIRED");
     expect(result.order.totalCents).toBe(100000);
   });
@@ -484,10 +636,13 @@ describe("handleSellTickets — discount codes", () => {
       }),
     ]);
 
-    const outcomes = [resultA, resultB].map((r) => ({
-      discounted: r.order.discountCents > 0,
-      reason: r.order.discountRejectReason,
-    }));
+    const outcomes = [resultA, resultB].map((r) => {
+      if (!r.order) throw new Error(`unexpected failure: ${JSON.stringify(r)}`);
+      return {
+        discounted: r.order.discountCents > 0,
+        reason: r.order.discountRejectReason,
+      };
+    });
     expect(outcomes.filter((o) => o.discounted)).toHaveLength(1);
     expect(outcomes.filter((o) => o.reason === "DISCOUNT_MAX_REDEEMED")).toHaveLength(1);
 
@@ -498,6 +653,7 @@ describe("handleSellTickets — discount codes", () => {
       items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["DR-C"] }],
       discountCode: "LIMITED",
     });
+    if (!third.order) throw new Error(`unexpected failure: ${JSON.stringify(third)}`);
     expect(third.order.discountRejectReason).toBe("DISCOUNT_MAX_REDEEMED");
   });
 });
@@ -520,6 +676,7 @@ describe("handleSellTickets — Airpay payment", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PENDING");
     expect(result.order.paymentMethod).toBe("AIRPAY_ONLINE");
     expect(result.order.providerReference).toBe("AP-PENDING-1");
@@ -544,8 +701,46 @@ describe("handleSellTickets — Airpay payment", () => {
       phoneNumber: "0712345678",
     });
 
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PAID");
     expect(await prisma.notificationLog.count({ where: { type: "ORDER_CONFIRMATION", recipient: buyer.email } })).toBe(1);
+  });
+
+  // User.phone is now unique (it also doubles as the phone-OTP sign-in key
+  // — see auth.ts/phone-otp.ts). This opportunistic capture has no
+  // uniqueness check of its own; the charge itself must never fail just
+  // because the typed mobile-money number already belongs to someone else.
+  it("completes the charge even when the checkout phone number already belongs to a different account", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PAID", reference: "AP-PHONE-COLLISION-1" });
+    const { organizationId } = await newOrganizer();
+    // A number unlikely to collide with the many other tests in this file
+    // that hardcode "0712345678" as their AIRPAY_ONLINE phoneNumber — those
+    // are fine (the P2002 guard under test here protects them too), but
+    // reusing it HERE as the pre-claimed collision phone would make this
+    // test itself racy against test order/history in the shared test DB.
+    const collisionPhone = `07${Math.floor(10_000_000 + Math.random() * 89_999_999)}`;
+    const otherBuyer = await createTestUser();
+    await prisma.user.update({
+      where: { id: otherBuyer.id },
+      data: { phone: normalizeTanzaniaPhone(collisionPhone) },
+    });
+
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "airpay-phone-collision",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["AP-COLLIDE-0001"] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: collisionPhone,
+    });
+
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+    const freshBuyer = await prisma.user.findUnique({ where: { id: buyer.id } });
+    expect(freshBuyer?.phone).toBeNull(); // write was skipped, not failed over
   });
 
   it("creates a PAYMENT_FAILED order with no tickets/items when the charge is declined outright", async () => {
@@ -564,6 +759,7 @@ describe("handleSellTickets — Airpay payment", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PAYMENT_FAILED");
     expect(result.order.providerMessage).toBe("Invalid phone number");
     expect(result.order.tickets).toEqual([]);
@@ -601,6 +797,7 @@ describe("handleSellTickets — Airpay payment", () => {
     });
 
     expect(result.oversold).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("NEEDS_REVIEW");
   });
 
@@ -621,6 +818,7 @@ describe("handleSellTickets — Airpay payment", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!failed.order) throw new Error(`unexpected failure: ${JSON.stringify(failed)}`);
     expect(failed.order.status).toBe("PAYMENT_FAILED");
 
     // Retry — a genuinely new clientId (a new "Pay" tap), same ticket type.
@@ -636,6 +834,7 @@ describe("handleSellTickets — Airpay payment", () => {
       phoneNumber: "0712345678",
     });
 
+    if (!retried.order) throw new Error(`unexpected failure: ${JSON.stringify(retried)}`);
     expect(retried.order.status).toBe("PENDING");
     expect(retried.order.id).not.toBe(failed.order.id);
     expect(retried.order.providerReference).toBe("AP-RETRY-PENDING");
@@ -645,6 +844,301 @@ describe("handleSellTickets — Airpay payment", () => {
 
     expect(await prisma.ticket.findUnique({ where: { code: "AP-RETRY-0001" } })).toBeNull(); // failed attempt issued nothing
     expect(await prisma.ticket.findUnique({ where: { code: "AP-RETRY-0002" } })).not.toBeNull();
+  });
+
+  // Order.buyerPhone — persisted per-order (unlike User.phone, which a later
+  // order could overwrite) so src/lib/purchase-velocity.ts can look across
+  // orders. See Order.buyerPhone's schema comment.
+  it("persists the checkout phone number on the order itself", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PAID", reference: "AP-BUYERPHONE-1" });
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "buyerphone-paid",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["BP-PAID-0001"] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    const saved = await prisma.order.findUniqueOrThrow({ where: { id: result.order.id } });
+    expect(saved.buyerPhone).toBe(normalizeTanzaniaPhone("0712345678"));
+  });
+
+  it("persists the checkout phone number even on a FAILED charge's order", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "FAILED", reference: "", message: "Declined" });
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "buyerphone-failed",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["BP-FAIL-0001"] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0798765432",
+    });
+
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAYMENT_FAILED");
+    const saved = await prisma.order.findUniqueOrThrow({ where: { id: result.order.id } });
+    expect(saved.buyerPhone).toBe(normalizeTanzaniaPhone("0798765432"));
+  });
+
+  it("leaves buyerPhone null for an order with no checkout phone (no paymentMethod)", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 0, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "buyerphone-none",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["BP-NONE-0001"] }],
+    });
+
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    const saved = await prisma.order.findUniqueOrThrow({ where: { id: result.order.id } });
+    expect(saved.buyerPhone).toBeNull();
+  });
+});
+
+// Free ticket checkout (price = TZS 0) — the client omits paymentMethod
+// entirely for a free cart (see EventDetailClient.tsx's isFreeOrder), which
+// hits the same "no charge attempt" path this suite already covers for a
+// legacy/unspecified paymentMethod. These tests instead pin down the
+// behaviour explicitly for the free-ticket case, including the defensive
+// AIRPAY_ONLINE-with-nothing-to-charge guard in handleSellTickets itself.
+describe("handleSellTickets — free tickets", () => {
+  it("creates a PAID order instantly for a free ticket type, without ever calling the payment provider", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 0, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "free-ticket-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 2, codes: ["FREE-00001", "FREE-00002"] }],
+      // No paymentMethod/phoneNumber/mobileNetwork — exactly what the
+      // client sends for a free order.
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+    expect(result.order.totalCents).toBe(0);
+    expect(result.order.paymentMethod).toBeNull();
+    expect(mockInitiateCharge).not.toHaveBeenCalled();
+
+    const updatedTt = await prisma.ticketType.findUniqueOrThrow({ where: { id: tt.id } });
+    expect(updatedTt.quantitySold).toBe(2);
+    expect(await prisma.notificationLog.count({ where: { type: "ORDER_CONFIRMATION", recipient: buyer.email } })).toBe(1);
+  });
+
+  it("still goes through the real payment flow for a paid ticket (unaffected by the free-order path)", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PENDING", reference: "AP-STILL-PAID-1" });
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 150000, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "paid-ticket-still-pays",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["PAID-00001"] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+      mobileNetwork: "MPESA",
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PENDING");
+    expect(result.order.paymentMethod).toBe("AIRPAY_ONLINE");
+    expect(result.order.providerReference).toBe("AP-STILL-PAID-1");
+    expect(mockInitiateCharge).toHaveBeenCalledTimes(1);
+    expect(mockInitiateCharge).toHaveBeenCalledWith(
+      expect.objectContaining({ amountCents: 150000, phoneNumber: "0712345678", mobileNetwork: "MPESA" })
+    );
+  });
+
+  it("defensively skips AirPay even if a stale client sends AIRPAY_ONLINE for an all-free cart", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 0, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "free-ticket-stale-client",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["FREE-STALE-0001"] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+    expect(mockInitiateCharge).not.toHaveBeenCalled();
+  });
+
+  // Bug report: free ticket orders completed on screen but the buyer never
+  // got a confirmation email. The "sends a PAID order instantly" test above
+  // already pins notificationLog.count === 1 for that case; these two cover
+  // the other two things the report asked to confirm — an offline/cash
+  // ticket (paymentMethod OFFLINE_DEFERRED, no AirPay involved at all) gets
+  // the same confirmation, and the recipient resolves to the real email a
+  // buyer registered with through the new attendee/organiser signup split.
+  it("also sends the order confirmation for an offline/cash (OFFLINE_DEFERRED) ticket", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 0, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "cash-ticket-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["CASH-00001"] }],
+      paymentMethod: "OFFLINE_DEFERRED",
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+    expect(result.order.paymentMethod).toBe("OFFLINE_DEFERRED");
+    expect(mockInitiateCharge).not.toHaveBeenCalled();
+    expect(await prisma.notificationLog.count({ where: { type: "ORDER_CONFIRMATION", recipient: buyer.email } })).toBe(1);
+  });
+
+  it("resolves the confirmation recipient to the exact email a buyer registered with via the attendee signup flow", async () => {
+    const { organizationId } = await newOrganizer();
+    const event = await createTestEvent(organizationId, [{ priceCents: 0, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const email = `attendee-free-ticket-${Date.now()}@example.com`;
+    const registerRes = await registerPOST(
+      new Request("http://localhost/api/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forwarded-for": `10.0.2.${Date.now() % 250}` },
+        body: JSON.stringify({ name: "Asha Buyer", email, password: "password123", accountType: "ATTENDEE" }),
+      })
+    );
+    expect(registerRes.status).toBe(201);
+    const { user: registeredUser } = await registerRes.json();
+
+    const result = await handleSellTickets(registeredUser.id, {
+      clientId: "free-ticket-attendee-signup",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["FREE-ATTENDEE-0001"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+    const log = await prisma.notificationLog.findFirst({
+      where: { type: "ORDER_CONFIRMATION", recipient: email },
+    });
+    expect(log).not.toBeNull();
+  });
+});
+
+describe("handleSellTickets — ticket type sold out WhatsApp", () => {
+  it("sends the organiser a WhatsApp when the last ticket of a type sells", async () => {
+    const phone = "0712300001";
+    const { organizationId } = await newOrganizer(phone);
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 1 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "sold-out-last-ticket",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["SOLDOUT-00001"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    const logs = await prisma.notificationLog.findMany({ where: { type: "TICKET_TYPE_SOLD_OUT", recipient: phone } });
+    expect(logs).toHaveLength(1);
+    expect(logs[0].body).toContain(tt.name);
+    expect(logs[0].body).toContain(event.title);
+  });
+
+  it("does not send twice for the same ticket type, even across a second genuine sell-out (idempotent)", async () => {
+    const phone = "0712300002";
+    const { user: organizer, organizationId } = await newOrganizer(phone);
+    const buyerA = await createTestUser();
+    const buyerB = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 1 }]);
+    const tt = event.ticketTypes[0];
+
+    const first = await handleSellTickets(buyerA.id, {
+      clientId: "sold-out-idempotent-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["SOLDOUT-IDEM-0001"] }],
+    });
+    expect(first.ok).toBe(true);
+    expect(await prisma.notificationLog.count({ where: { type: "TICKET_TYPE_SOLD_OUT", recipient: phone } })).toBe(1);
+
+    // Organiser raises capacity — exactly the fix the first WhatsApp
+    // suggested — and it genuinely sells out a second time. "Only send once
+    // per ticket type per event" means this must still not re-fire, not
+    // merely that overselling an already-exhausted type doesn't.
+    await handleEditEvent(organizer.id, organizationId, {
+      eventId: event.id,
+      ticketTypes: [{ id: tt.id, name: tt.name, priceCents: tt.priceCents, quantityTotal: 2 }],
+    });
+    const second = await handleSellTickets(buyerB.id, {
+      clientId: "sold-out-idempotent-2",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["SOLDOUT-IDEM-0002"] }],
+    });
+    expect(second.ok).toBe(true);
+    expect(second.oversold).toBe(false);
+    expect(await prisma.notificationLog.count({ where: { type: "TICKET_TYPE_SOLD_OUT", recipient: phone } })).toBe(1);
+  });
+
+  it("does not send while the ticket type still has capacity remaining", async () => {
+    const phone = "0712300003";
+    const { organizationId } = await newOrganizer(phone);
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 5 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "sold-out-not-yet",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 2, codes: ["NOTYET-00001", "NOTYET-00002"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    expect(await prisma.notificationLog.count({ where: { type: "TICKET_TYPE_SOLD_OUT", recipient: phone } })).toBe(0);
+  });
+
+  it("skips the WhatsApp silently when the org owner has no phone on file", async () => {
+    const { organizationId } = await newOrganizer(); // no phone
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 1 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "sold-out-no-phone",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["NOPHONE-00001"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    // Scoped by this ticket type's own id (embedded in `subject`), not just
+    // `type` alone — other tests in this file create their own
+    // TICKET_TYPE_SOLD_OUT rows against the same shared test database.
+    expect(
+      await prisma.notificationLog.count({ where: { type: "TICKET_TYPE_SOLD_OUT", subject: `Ticket type sold out — ${tt.id}` } })
+    ).toBe(0);
   });
 });
 
@@ -662,6 +1156,7 @@ describe("handleCheckOrderPaymentStatus", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     return { buyer, event, tt, orderId: sale.order.id as string };
   }
 
@@ -672,6 +1167,7 @@ describe("handleCheckOrderPaymentStatus", () => {
     const result = await handleCheckOrderPaymentStatus({ orderId });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PAID");
     expect(result.ticketTypeUpdates).toEqual([]);
     expect(await prisma.notificationLog.count({ where: { type: "ORDER_CONFIRMATION", recipient: buyer.email } })).toBe(1);
@@ -684,12 +1180,44 @@ describe("handleCheckOrderPaymentStatus", () => {
     const result = await handleCheckOrderPaymentStatus({ orderId });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PAYMENT_FAILED");
     expect(result.order.providerMessage).toBe("Insufficient funds");
     expect(result.ticketTypeUpdates).toEqual([{ id: tt.id, quantitySold: 0 }]);
     const updatedTt = await prisma.ticketType.findUniqueOrThrow({ where: { id: tt.id } });
     expect(updatedTt.quantitySold).toBe(0);
     expect(await prisma.notificationLog.count({ where: { type: "ORDER_PAYMENT_FAILED", recipient: buyer.email } })).toBe(1);
+  });
+
+  it("flips a PENDING exhibitor space booking to PAYMENT_FAILED and releases the bundled staff passes too", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PENDING", reference: `AP-EXH-${Date.now()}-${Math.random()}` });
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(
+      organizationId,
+      [{ priceCents: 500000, quantityTotal: 5, kind: "EXHIBITOR_SPACE", staffPassesPerSpace: 2 }]
+    );
+    const space = event.ticketTypes[0];
+    const companion = await prisma.ticketType.findUniqueOrThrow({ where: { parentSpaceTicketTypeId: space.id } });
+    const sale = await handleSellTickets(buyer.id, {
+      clientId: `exhibitor-pending-${Date.now()}`,
+      eventId: event.id,
+      items: [{ ticketTypeId: space.id, quantity: 1 }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
+    mockVerifyAirpayOrder.mockResolvedValue({ status: "FAILED", reference: "irrelevant" });
+
+    const result = await handleCheckOrderPaymentStatus({ orderId: sale.order.id });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAYMENT_FAILED");
+    const updatedSpace = await prisma.ticketType.findUniqueOrThrow({ where: { id: space.id } });
+    const updatedCompanion = await prisma.ticketType.findUniqueOrThrow({ where: { id: companion.id } });
+    expect(updatedSpace.quantitySold).toBe(0);
+    expect(updatedCompanion.quantitySold).toBe(0);
   });
 
   it("is idempotent — a second FAILED check on an already-resolved order does not double-release inventory", async () => {
@@ -715,8 +1243,43 @@ describe("handleCheckOrderPaymentStatus", () => {
     mockVerifyAirpayOrder.mockClear();
     const result = await handleCheckOrderPaymentStatus({ orderId });
 
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("PAID");
     expect(mockVerifyAirpayOrder).not.toHaveBeenCalled();
+  });
+
+  it("does not send a delay notice for an order still PENDING under 60s", async () => {
+    const { buyer, orderId } = await pendingOrder();
+    // A phone unique to this test, not a shared literal: NotificationLog has
+    // no orderId column, so a count scoped by `recipient` alone would also
+    // match rows a different test (or an earlier suite run against this
+    // same persistent test database) left behind for the same number.
+    const phone = `0713${Date.now().toString().slice(-6)}`;
+    await prisma.user.update({ where: { id: buyer.id }, data: { phone } });
+    mockVerifyAirpayOrder.mockResolvedValue({ status: "PENDING", reference: "irrelevant" });
+
+    await handleCheckOrderPaymentStatus({ orderId });
+
+    expect(await prisma.notificationLog.count({ where: { type: "PAYMENT_DELAYED", recipient: phone } })).toBe(0);
+  });
+
+  it("sends a one-time WhatsApp delay notice once a PENDING order has been waiting over 60s", async () => {
+    const { buyer, orderId } = await pendingOrder();
+    const phone = `0714${Date.now().toString().slice(-6)}`;
+    await prisma.user.update({ where: { id: buyer.id }, data: { phone } });
+    await prisma.order.update({ where: { id: orderId }, data: { createdAt: new Date(Date.now() - 70_000) } });
+    mockVerifyAirpayOrder.mockResolvedValue({ status: "PENDING", reference: "irrelevant" });
+
+    const result = await handleCheckOrderPaymentStatus({ orderId });
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PENDING");
+    const logs = await prisma.notificationLog.findMany({ where: { type: "PAYMENT_DELAYED", recipient: phone } });
+    expect(logs).toHaveLength(1);
+    expect(logs[0].body).toContain("do NOT pay again");
+
+    // A second poll on the still-PENDING order must not resend it.
+    await handleCheckOrderPaymentStatus({ orderId });
+    expect(await prisma.notificationLog.count({ where: { type: "PAYMENT_DELAYED", recipient: phone } })).toBe(1);
   });
 });
 
@@ -734,6 +1297,7 @@ describe("handleCancelPendingOrder", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     return { buyer, tt, orderId: sale.order.id as string };
   }
 
@@ -786,6 +1350,7 @@ describe("handleMarkOrderPaid", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     return { organizer, organizationId, buyer, tt, orderId: sale.order.id as string };
   }
 
@@ -821,6 +1386,168 @@ describe("handleMarkOrderPaid", () => {
     expect(second.ok).toBe(true);
     expect(second.order.status).toBe("PAID");
     expect(await prisma.notificationLog.count({ where: { type: "ORDER_CONFIRMATION", recipient: buyer.email } })).toBe(1);
+  });
+});
+
+describe("TICKET_CREDIT — ticket-bundled wallet credit", () => {
+  it("credits the buyer's event wallet for an instant-PAID purchase, creating the wallet if needed", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 200000, quantityTotal: 10, includedCreditCents: 15000 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "credit-instant-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["CREDIT-00001"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(15000);
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+    expect(txs[0].amountCents).toBe(15000);
+    expect(txs[0].sourceOrderId).toBe(result.order.id);
+  });
+
+  it("creates no wallet at all for an ordinary ticket type with no bundled credit", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 200000, quantityTotal: 10 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "credit-none-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: ["CREDIT-00002"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    const wallet = await prisma.wallet.findUnique({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet).toBeNull();
+  });
+
+  it("credits only once a PENDING order resolves PAID via handleCheckOrderPaymentStatus, not at order creation", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PENDING", reference: `AP-CREDIT-${Date.now()}-${Math.random()}` });
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10, includedCreditCents: 5000 }]);
+    const tt = event.ticketTypes[0];
+
+    const sale = await handleSellTickets(buyer.id, {
+      clientId: `credit-pending-${Date.now()}`,
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CREDIT-PEND-${Date.now()}`] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
+    expect(sale.order.status).toBe("PENDING");
+
+    const walletBeforeConfirm = await prisma.wallet.findUnique({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(walletBeforeConfirm).toBeNull();
+
+    mockVerifyAirpayOrder.mockResolvedValue({ status: "PAID", reference: "irrelevant" });
+    const result = await handleCheckOrderPaymentStatus({ orderId: sale.order.id });
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("PAID");
+
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(5000);
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+  });
+
+  it("credits only once a PENDING order is marked paid via handleMarkOrderPaid, not at order creation", async () => {
+    mockInitiateCharge.mockResolvedValue({ status: "PENDING", reference: `AP-CREDIT-MARK-${Date.now()}-${Math.random()}` });
+    const { user: organizer, organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 100000, quantityTotal: 10, includedCreditCents: 7000 }]);
+    const tt = event.ticketTypes[0];
+
+    const sale = await handleSellTickets(buyer.id, {
+      clientId: `credit-markpaid-${Date.now()}`,
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CREDIT-MARK-${Date.now()}`] }],
+      paymentMethod: "AIRPAY_ONLINE",
+      phoneNumber: "0712345678",
+    });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
+    expect(sale.order.status).toBe("PENDING");
+
+    const result: any = await handleMarkOrderPaid(organizer.id, organizationId, { orderId: sale.order.id });
+    expect(result.ok).toBe(true);
+    expect(result.order.status).toBe("PAID");
+
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(7000);
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+
+    // Idempotent — marking an already-PAID order paid again must not
+    // double-credit (mirrors handleMarkOrderPaid's own idempotency test).
+    await handleMarkOrderPaid(organizer.id, organizationId, { orderId: sale.order.id });
+    const walletAfter = await prisma.wallet.findUniqueOrThrow({ where: { id: wallet.id } });
+    expect(walletAfter.balanceCents).toBe(7000);
+  });
+
+  it("credits a group checkout's shared wallet, not a second one", async () => {
+    const { organizationId } = await newOrganizer();
+    const lead = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 50000, quantityTotal: 10, includedCreditCents: 2000 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(lead.id, {
+      clientId: "credit-group-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 3, codes: ["CG-1", "CG-2", "CG-3"] }],
+      group: { name: "The Credit Family", memberNames: ["Asha", "Juma", "Fatuma"] },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.sharedWallet) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+
+    const walletCount = await prisma.wallet.count({ where: { eventId: event.id, ownerUserId: lead.id } });
+    expect(walletCount).toBe(1);
+    const wallet = await prisma.wallet.findUniqueOrThrow({ where: { id: result.sharedWallet.id } });
+    expect(wallet.balanceCents).toBe(6000); // 2000 * 3
+  });
+
+  it("multiplies bundled credit by quantity in a single transaction row, not N", async () => {
+    const { organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(organizationId, [{ priceCents: 200000, quantityTotal: 10, includedCreditCents: 15000 }]);
+    const tt = event.ticketTypes[0];
+
+    const result = await handleSellTickets(buyer.id, {
+      clientId: "credit-qty-1",
+      eventId: event.id,
+      items: [{ ticketTypeId: tt.id, quantity: 4, codes: ["CQ-1", "CQ-2", "CQ-3", "CQ-4"] }],
+    });
+
+    expect(result.ok).toBe(true);
+    const wallet = await prisma.wallet.findUniqueOrThrow({
+      where: { eventId_ownerUserId: { eventId: event.id, ownerUserId: buyer.id } },
+    });
+    expect(wallet.balanceCents).toBe(60000); // 15000 * 4
+    const txs = await prisma.walletTransaction.findMany({ where: { walletId: wallet.id, type: "TICKET_CREDIT" } });
+    expect(txs).toHaveLength(1);
+    expect(txs[0].amountCents).toBe(60000);
   });
 });
 
@@ -905,6 +1632,88 @@ describe("handleEditEvent — discount codes", () => {
 });
 
 describe("handleEditEvent", () => {
+  it("persists rotatingQrEnabled", async () => {
+    const { user: organizer, organizationId } = await newOrganizer();
+    const event = await createTestEvent(organizationId);
+    expect(event.rotatingQrEnabled).toBe(false);
+
+    const result = await handleEditEvent(organizer.id, organizationId, {
+      eventId: event.id,
+      rotatingQrEnabled: true,
+    });
+    expect(result.ok).toBe(true);
+
+    const updated = await prisma.event.findUniqueOrThrow({ where: { id: event.id } });
+    expect(updated.rotatingQrEnabled).toBe(true);
+  });
+
+  it("creating an EXHIBITOR_SPACE ticket type auto-creates its staff-pass companion, sized by quantityTotal * staffPassesPerSpace", async () => {
+    const { user: organizer, organizationId } = await newOrganizer();
+    const event = await createTestEvent(organizationId);
+
+    const result = await handleEditEvent(organizer.id, organizationId, {
+      eventId: event.id,
+      exhibitorBookingEnabled: true,
+      ticketTypes: [
+        { clientId: "space-1", name: "Premium Booth", kind: "EXHIBITOR_SPACE", exhibitorZone: "Food Village", priceCents: 500000, quantityTotal: 5, staffPassesPerSpace: 3 },
+      ],
+    });
+
+    expect(result.ok).toBe(true);
+    const space = await prisma.ticketType.findUniqueOrThrow({ where: { clientId: "space-1" } });
+    const companion = await prisma.ticketType.findUnique({ where: { parentSpaceTicketTypeId: space.id } });
+    expect(companion).not.toBeNull();
+    expect(companion!.kind).toBe("EXHIBITOR_STAFF_PASS");
+    expect(companion!.quantityTotal).toBe(15); // 5 * 3
+    expect(companion!.priceCents).toBe(0);
+
+    const updatedEvent = await prisma.event.findUniqueOrThrow({ where: { id: event.id } });
+    expect(updatedEvent.exhibitorBookingEnabled).toBe(true);
+  });
+
+  it("keeps an EXHIBITOR_SPACE's companion quantityTotal in sync when the space's own quantity changes", async () => {
+    const { user: organizer, organizationId } = await newOrganizer();
+    const event = await createTestEvent(organizationId, [
+      { name: "Premium Booth", kind: "EXHIBITOR_SPACE", priceCents: 500000, quantityTotal: 5, staffPassesPerSpace: 2 },
+    ]);
+    const space = event.ticketTypes[0];
+
+    const result = await handleEditEvent(organizer.id, organizationId, {
+      eventId: event.id,
+      ticketTypes: [
+        { id: space.id, clientId: space.clientId ?? space.id, name: space.name, kind: "EXHIBITOR_SPACE", priceCents: space.priceCents, quantityTotal: 8, staffPassesPerSpace: 2 },
+      ],
+    });
+
+    expect(result.ok).toBe(true);
+    const companion = await prisma.ticketType.findUniqueOrThrow({ where: { parentSpaceTicketTypeId: space.id } });
+    expect(companion.quantityTotal).toBe(16); // 8 * 2
+  });
+
+  it("refuses to shrink a space's staff-pass companion below passes already sold", async () => {
+    const { user: organizer, organizationId } = await newOrganizer();
+    const event = await createTestEvent(organizationId, [
+      { name: "Premium Booth", kind: "EXHIBITOR_SPACE", priceCents: 500000, quantityTotal: 5, staffPassesPerSpace: 2 },
+    ]);
+    const space = event.ticketTypes[0];
+    const buyer = await createTestUser();
+    await handleSellTickets(buyer.id, {
+      clientId: "presell-exhibitor-space",
+      eventId: event.id,
+      items: [{ ticketTypeId: space.id, quantity: 3 }], // sells 6 of the 10 bundled passes
+    });
+
+    const result = await handleEditEvent(organizer.id, organizationId, {
+      eventId: event.id,
+      ticketTypes: [
+        { id: space.id, clientId: space.clientId ?? space.id, name: space.name, kind: "EXHIBITOR_SPACE", priceCents: space.priceCents, quantityTotal: 4, staffPassesPerSpace: 1 }, // 4*1=4 < 6 already sold
+      ],
+    });
+
+    expect(result.ok).toBe(false);
+    expect((result as any).reason).toBe("QUANTITY_BELOW_SOLD");
+  });
+
   it("creates a registration question with no id, then updates the same row on replay with the now-known id", async () => {
     const { user: organizer, organizationId } = await newOrganizer();
     const event = await createTestEvent(organizationId);
@@ -914,6 +1723,7 @@ describe("handleEditEvent", () => {
       registrationQuestions: [{ clientId: "q-client-1", label: "T-shirt size?", type: "SELECT", options: "S,M,L" }],
     });
     expect(first.ok).toBe(true);
+    if (!first.event) throw new Error(`unexpected failure: ${JSON.stringify(first)}`);
     expect(first.event.registrationQuestions).toHaveLength(1);
     const created = first.event.registrationQuestions[0];
     expect(created.label).toBe("T-shirt size?");
@@ -923,6 +1733,7 @@ describe("handleEditEvent", () => {
       registrationQuestions: [{ id: created.id, clientId: "q-client-1", label: "T-shirt size (updated)?", type: "SELECT", options: "S,M,L,XL" }],
     });
     expect(second.ok).toBe(true);
+    if (!second.event) throw new Error(`unexpected failure: ${JSON.stringify(second)}`);
     expect(second.event.registrationQuestions).toHaveLength(1);
     expect(second.event.registrationQuestions[0].id).toBe(created.id);
     expect(second.event.registrationQuestions[0].label).toBe("T-shirt size (updated)?");
@@ -991,12 +1802,14 @@ describe("handleEditEvent", () => {
       eventId: event.id,
       waiverText: "Please sign here.",
     });
+    if (!withWaiver.event) throw new Error(`unexpected failure: ${JSON.stringify(withWaiver)}`);
     expect(withWaiver.event.waiverText).toBe("Please sign here.");
 
     const cleared = await handleEditEvent(organizer.id, organizationId, {
       eventId: event.id,
       waiverText: null,
     });
+    if (!cleared.event) throw new Error(`unexpected failure: ${JSON.stringify(cleared)}`);
     expect(cleared.event.waiverText).toBeNull();
   });
 
@@ -1011,12 +1824,14 @@ describe("handleEditEvent", () => {
       ticketTypes: [{ id: tt.id, clientId: tt.clientId ?? tt.id, name: tt.name, priceCents: tt.priceCents, quantityTotal: tt.quantityTotal, isFastTrack: true }],
     });
     expect(flagged.ok).toBe(true);
+    if (!flagged.event) throw new Error(`unexpected failure: ${JSON.stringify(flagged)}`);
     expect(flagged.event.ticketTypes[0].isFastTrack).toBe(true);
 
     const unflagged = await handleEditEvent(organizer.id, organizationId, {
       eventId: event.id,
       ticketTypes: [{ id: tt.id, clientId: tt.clientId ?? tt.id, name: tt.name, priceCents: tt.priceCents, quantityTotal: tt.quantityTotal, isFastTrack: false }],
     });
+    if (!unflagged.event) throw new Error(`unexpected failure: ${JSON.stringify(unflagged)}`);
     expect(unflagged.event.ticketTypes[0].isFastTrack).toBe(false);
   });
 
@@ -1030,6 +1845,7 @@ describe("handleEditEvent", () => {
       eventType: "FOOTBALL",
     });
     expect(result.ok).toBe(true);
+    if (!result.event) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.event.eventType).toBe("FOOTBALL");
   });
 });
@@ -1045,6 +1861,7 @@ describe("handleCheckIn", () => {
       eventId: event.id,
       items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CHK-${Date.now()}-${Math.random()}`] }],
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     return { code: sale.order.tickets[0].code as string, organizer, organizationId };
   }
 
@@ -1052,6 +1869,7 @@ describe("handleCheckIn", () => {
     const { code, organizer, organizationId } = await soldTicket();
     const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
     expect(result.ok).toBe(true);
+    if (!result.ticket) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.ticket.checkedIn).toBe(true);
   });
 
@@ -1089,6 +1907,7 @@ describe("handleCheckIn", () => {
       eventId: event.id,
       items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CHKREV-${Date.now()}`] }],
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     expect(sale.order.status).toBe("NEEDS_REVIEW");
 
     const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: sale.order.tickets[0].code });
@@ -1108,6 +1927,7 @@ describe("handleCheckIn", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
 
     const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: sale.order.tickets[0].code });
     expect(result.ok).toBe(false);
@@ -1127,6 +1947,7 @@ describe("handleCheckIn", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     mockVerifyAirpayOrder.mockResolvedValue({ status: "FAILED", reference: "irrelevant" });
     await handleCheckOrderPaymentStatus({ orderId: sale.order.id });
 
@@ -1158,9 +1979,11 @@ describe("handleCheckIn", () => {
       eventId: event.id,
       items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`CHKVIP-${Date.now()}`] }],
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
 
     const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: sale.order.tickets[0].code });
     expect(result.ok).toBe(true);
+    if (!result.ticket) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.ticket.isFastTrack).toBe(true);
   });
 
@@ -1168,7 +1991,80 @@ describe("handleCheckIn", () => {
     const { code, organizer, organizationId } = await soldTicket();
     const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
     expect(result.ok).toBe(true);
+    if (!result.ticket) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.ticket.isFastTrack).toBe(false);
+  });
+
+  it("logs a duplicate scan attempt on re-scan, with the scanning user and event", async () => {
+    const { code, organizer, organizationId } = await soldTicket();
+    await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
+    await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
+
+    const ticket = await prisma.ticket.findUniqueOrThrow({ where: { code } });
+    const attempts = await prisma.ticketScanAttempt.findMany({ where: { ticketId: ticket.id } });
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ scannedByUserId: organizer.id, eventId: ticket.eventId });
+  });
+
+  it("never logs a duplicate attempt for the FIRST (successful) check-in", async () => {
+    const { code, organizer, organizationId } = await soldTicket();
+    await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
+
+    const ticket = await prisma.ticket.findUniqueOrThrow({ where: { code } });
+    const attempts = await prisma.ticketScanAttempt.findMany({ where: { ticketId: ticket.id } });
+    expect(attempts).toHaveLength(0);
+  });
+
+  it("still returns the normal alreadyCheckedIn response even if logging the attempt fails", async () => {
+    const { code, organizer, organizationId } = await soldTicket();
+    await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
+
+    const spy = vi.spyOn(prisma.ticketScanAttempt, "create").mockRejectedValueOnce(new Error("db hiccup"));
+    const second = await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
+    expect(second.ok).toBe(true);
+    expect(second.alreadyCheckedIn).toBe(true);
+    spy.mockRestore();
+  });
+
+  describe("rotating QR proof", () => {
+    async function soldTicketWithRotation() {
+      const result = await soldTicket();
+      await prisma.event.update({
+        where: { id: (await prisma.ticket.findUniqueOrThrow({ where: { code: result.code } })).eventId },
+        data: { rotatingQrEnabled: true },
+      });
+      return result;
+    }
+
+    it("checks in normally with a valid code:proof", async () => {
+      const { code, organizer, organizationId } = await soldTicketWithRotation();
+      const ticket = await prisma.ticket.findUniqueOrThrow({ where: { code } });
+      const secret = await deriveTicketSecret(ticket.id);
+      const proof = await currentRotatingProof(secret);
+
+      const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: `${code}:${proof}` });
+      expect(result.ok).toBe(true);
+      if (!result.ticket) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+      expect(result.ticket.checkedIn).toBe(true);
+    });
+
+    it("rejects a stale/wrong proof with STALE_QR, without checking the ticket in", async () => {
+      const { code, organizer, organizationId } = await soldTicketWithRotation();
+      const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: `${code}:wrongproof` });
+      expect(result.ok).toBe(false);
+      expect((result as any).reason).toBe("STALE_QR");
+
+      const ticket = await prisma.ticket.findUniqueOrThrow({ where: { code } });
+      expect(ticket.checkedIn).toBe(false);
+    });
+
+    it("still checks in normally on a bare code with no proof, even when rotation is enabled — regression guard for manual/email entry", async () => {
+      const { code, organizer, organizationId } = await soldTicketWithRotation();
+      const result = await handleCheckIn(organizer.id, organizationId, { ticketCode: code });
+      expect(result.ok).toBe(true);
+      if (!result.ticket) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+      expect(result.ticket.checkedIn).toBe(true);
+    });
   });
 });
 
@@ -1183,6 +2079,7 @@ describe("handleRefundOrder", () => {
       eventId: event.id,
       items: [{ ticketTypeId: tt.id, quantity: 1, codes: [`RFD-${Date.now()}-${Math.random()}`] }],
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
     return { organizer, organizationId, buyer, event, tt, orderId: sale.order.id as string };
   }
 
@@ -1192,9 +2089,37 @@ describe("handleRefundOrder", () => {
     const result = await handleRefundOrder(organizer.id, organizationId, { orderId });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("REFUNDED");
     const updatedTt = await prisma.ticketType.findUniqueOrThrow({ where: { id: tt.id } });
     expect(updatedTt.quantitySold).toBe(0);
+  });
+
+  it("refunding an exhibitor space booking also releases its bundled staff passes' inventory", async () => {
+    const { user: organizer, organizationId } = await newOrganizer();
+    const buyer = await createTestUser();
+    const event = await createTestEvent(
+      organizationId,
+      [{ priceCents: 500000, quantityTotal: 5, kind: "EXHIBITOR_SPACE", staffPassesPerSpace: 3 }]
+    );
+    const space = event.ticketTypes[0];
+    const companion = await prisma.ticketType.findUniqueOrThrow({ where: { parentSpaceTicketTypeId: space.id } });
+    const sale = await handleSellTickets(buyer.id, {
+      clientId: "refund-exhibitor-space",
+      eventId: event.id,
+      items: [{ ticketTypeId: space.id, quantity: 1 }],
+    });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
+
+    const result = await handleRefundOrder(organizer.id, organizationId, { orderId: sale.order.id });
+
+    expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
+    expect(result.order.status).toBe("REFUNDED");
+    const updatedSpace = await prisma.ticketType.findUniqueOrThrow({ where: { id: space.id } });
+    const updatedCompanion = await prisma.ticketType.findUniqueOrThrow({ where: { id: companion.id } });
+    expect(updatedSpace.quantitySold).toBe(0);
+    expect(updatedCompanion.quantitySold).toBe(0);
   });
 
   it("same-org staff can refund an order, not just the org's owner", async () => {
@@ -1205,6 +2130,7 @@ describe("handleRefundOrder", () => {
     const result = await handleRefundOrder(staff.id, organizationId, { orderId });
 
     expect(result.ok).toBe(true);
+    if (!result.order) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.order.status).toBe("REFUNDED");
     const updatedTt = await prisma.ticketType.findUniqueOrThrow({ where: { id: tt.id } });
     expect(updatedTt.quantitySold).toBe(0);
@@ -1254,6 +2180,7 @@ describe("handleRefundOrder", () => {
     await handleRefundOrder(organizer.id, organizationId, { orderId });
     const second = await handleRefundOrder(organizer.id, organizationId, { orderId });
     expect(second.ok).toBe(true);
+    if (!second.order) throw new Error(`unexpected failure: ${JSON.stringify(second)}`);
     expect(second.order.status).toBe("REFUNDED");
   });
 
@@ -1270,6 +2197,7 @@ describe("handleRefundOrder", () => {
       paymentMethod: "AIRPAY_ONLINE",
       phoneNumber: "0712345678",
     });
+    if (!sale.order) throw new Error(`unexpected failure: ${JSON.stringify(sale)}`);
 
     const result = await handleRefundOrder(organizer.id, organizationId, { orderId: sale.order.id });
     expect(result.ok).toBe(false);
@@ -1293,6 +2221,7 @@ describe("handleApplyVendor", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.status).toBe("PENDING");
     expect(result.vendor.ownerUserId).toBe(applicant.id);
   });
@@ -1318,6 +2247,7 @@ describe("handleApplyVendor", () => {
     } as any);
 
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.feeStatus).toBe("PAID");
     expect(result.vendor.stallFeeCents).toBe(5000);
   });
@@ -1355,6 +2285,8 @@ describe("handleApplyVendor", () => {
 
     const first = await handleApplyVendor(applicant.id, payload);
     const second = await handleApplyVendor(applicant.id, payload);
+    if (!first.vendor) throw new Error(`unexpected failure: ${JSON.stringify(first)}`);
+    if (!second.vendor) throw new Error(`unexpected failure: ${JSON.stringify(second)}`);
     expect(first.vendor.id).toBe(second.vendor.id);
     expect(await prisma.vendor.count({ where: { clientId: "vendor-client-replay" } })).toBe(1);
   });
@@ -1388,6 +2320,7 @@ describe("handleAddVendor", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.status).toBe("APPROVED");
     expect(result.vendor.badgeCode).toBe("VENDR-00001");
   });
@@ -1407,6 +2340,7 @@ describe("handleAddVendor", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.status).toBe("APPROVED");
   });
 
@@ -1458,6 +2392,7 @@ describe("handleAddSponsor", () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.sponsor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.sponsor.name).toBe("Red Bull");
     expect(result.sponsor.tier).toBe("Gold");
     expect(result.sponsor.feeCents).toBe(500000);
@@ -1870,6 +2805,7 @@ describe("handleApproveVendor / handleRejectVendor", () => {
       contactEmail: "pending@test.local",
       contactPhone: "0712345683",
     });
+    if (!applied.vendor) throw new Error(`unexpected failure: ${JSON.stringify(applied)}`);
     return { organizer, organizationId, applicant, event, vendorId: applied.vendor.id };
   }
 
@@ -1881,6 +2817,7 @@ describe("handleApproveVendor / handleRejectVendor", () => {
       badgeCode: "VENDR-APPROVE-1",
     });
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.status).toBe("APPROVED");
     expect(result.vendor.boothNumber).toBe("A12");
     expect(result.vendor.badgeCode).toBe("VENDR-APPROVE-1");
@@ -1899,6 +2836,7 @@ describe("handleApproveVendor / handleRejectVendor", () => {
     await handleApproveVendor(organizer.id, organizationId, { vendorId, badgeCode: "VENDR-IDEM-1" });
     const second = await handleApproveVendor(organizer.id, organizationId, { vendorId, badgeCode: "VENDR-IDEM-2" });
     expect(second.ok).toBe(true);
+    if (!second.vendor) throw new Error(`unexpected failure: ${JSON.stringify(second)}`);
     expect(second.vendor.status).toBe("APPROVED");
     // second call's badge code is ignored — already-approved vendors keep theirs
     expect(second.vendor.badgeCode).toBe("VENDR-IDEM-1");
@@ -1908,6 +2846,7 @@ describe("handleApproveVendor / handleRejectVendor", () => {
     const { organizer, organizationId, vendorId } = await pendingVendor();
     const result = await handleRejectVendor(organizer.id, organizationId, { vendorId });
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.status).toBe("REJECTED");
   });
 
@@ -1915,6 +2854,7 @@ describe("handleApproveVendor / handleRejectVendor", () => {
     const { organizer, organizationId, vendorId } = await pendingVendor(5000);
     const result = await handleRejectVendor(organizer.id, organizationId, { vendorId });
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.feeStatus).toBe("REFUNDED");
   });
 
@@ -1938,6 +2878,7 @@ describe("handleCheckInVendor", () => {
       category: "Food",
       badgeCode: `VENDR-CHECKIN-${event.id}`,
     });
+    if (!added.vendor) throw new Error(`unexpected failure: ${JSON.stringify(added)}`);
     return { organizer, organizationId, event, badgeCode: added.vendor.badgeCode as string };
   }
 
@@ -1945,6 +2886,7 @@ describe("handleCheckInVendor", () => {
     const { badgeCode, organizer, organizationId } = await approvedVendor();
     const result = await handleCheckInVendor(organizer.id, organizationId, { badgeCode });
     expect(result.ok).toBe(true);
+    if (!result.vendor) throw new Error(`unexpected failure: ${JSON.stringify(result)}`);
     expect(result.vendor.checkedIn).toBe(true);
   });
 
@@ -1970,9 +2912,11 @@ describe("handleCheckInVendor", () => {
         category: "Food",
         badgeCode: `VENDR-REVOKE-${event.id}`,
       });
+      if (!added.vendor) throw new Error(`unexpected failure: ${JSON.stringify(added)}`);
       return { organizer, organizationId, vendorId: added.vendor.id, badgeCode: added.vendor.badgeCode };
     })();
     const rejected = await handleRejectVendor(organizer.id, organizationId, { vendorId });
+    if (!rejected.vendor) throw new Error(`unexpected failure: ${JSON.stringify(rejected)}`);
 
     const result = await handleCheckInVendor(organizer.id, organizationId, { badgeCode: rejected.vendor.badgeCode });
     expect(result.ok).toBe(false);
@@ -2053,6 +2997,7 @@ describe("handleProvisionCredential", () => {
     const originalBuyer = await createTestUser();
     const holder = await createTestUser();
     const { event, order } = await createPaidOrder(organizationId, originalBuyer.id, 100000);
+    if (!order) throw new Error("order not found");
     await prisma.ticket.update({ where: { id: order.tickets[0].id }, data: { currentHolderUserId: holder.id } });
     const uid = uniqueUid();
 
@@ -2237,6 +3182,7 @@ describe("handleProvisionCredential", () => {
     const { user: organizer, organizationId } = await newOrganizer();
     const buyer = await createTestUser();
     const { event, order } = await createPaidOrder(organizationId, buyer.id, 100000);
+    if (!order) throw new Error("order not found");
 
     const result: any = await handleProvisionCredential(organizer.id, organizationId, {
       clientId: uniqueClientId(),
@@ -2612,6 +3558,7 @@ describe("handleChargeWallet — low wallet balance SMS", () => {
       category: "Food",
       badgeCode: `LOWBAL-${event.id}`,
     });
+    if (!added.vendor) throw new Error(`unexpected failure: ${JSON.stringify(added)}`);
     return { organizer, organizationId, event, wallet, vendorId: added.vendor.id as string, phone };
   }
 
@@ -2664,6 +3611,7 @@ describe("handleChargeWallet — low wallet balance SMS", () => {
       category: "Food",
       badgeCode: `LOWBALNP-${event.id}`,
     });
+    if (!added.vendor) throw new Error(`unexpected failure: ${JSON.stringify(added)}`);
 
     // Delta rather than an absolute count — this NotificationLog table is
     // shared across every test in this file (and every past run against
@@ -2702,6 +3650,7 @@ describe("handleSplitPayment", () => {
       category: "Food",
       badgeCode: `SPLIT-${uniqueClientId()}`,
     });
+    if (!added.vendor) throw new Error(`unexpected failure: ${JSON.stringify(added)}`);
     return { organizer, organizationId, event, wallet, vendorId: added.vendor.id as string };
   }
 

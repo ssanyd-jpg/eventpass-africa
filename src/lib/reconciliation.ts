@@ -60,6 +60,12 @@ export interface ReconciliationSummary {
   cashTicketRevenueCents: number; // OFFLINE_DEFERRED
   unspentWalletBalanceCents: number;
   vendorSalesCents: number;
+  // Forward liability, not a redemption figure — how much fungible ticket-
+  // bundled credit (TicketType.includedCreditCents) has been issued into
+  // wallets for this event. Unlike vendorSalesCents there's no "redeemed"
+  // counterpart: once credited it's indistinguishable from any other wallet
+  // balance source, so what's actually been spent isn't separately knowable.
+  ticketCreditIssuedCents: number;
   netBreakageCents: number; // unspent balance in wallets untouched > 90 days
 }
 
@@ -139,7 +145,7 @@ export async function getReconciliationData(eventId: string, now: Date = new Dat
 
   const breakageCutoff = new Date(now.getTime() - BREAKAGE_AGE_DAYS * 24 * 60 * 60 * 1000);
 
-  const [paidOrders, wallets, vendorSales, cashOrders, declarations, topups] = await Promise.all([
+  const [paidOrders, wallets, vendorSales, ticketCreditIssued, cashOrders, declarations, topups] = await Promise.all([
     prisma.order.findMany({
       where: { eventId, status: { in: ["PAID", "NEEDS_REVIEW"] } },
       select: { totalCents: true, paymentMethod: true },
@@ -147,6 +153,10 @@ export async function getReconciliationData(eventId: string, now: Date = new Dat
     prisma.wallet.findMany({ where: { eventId }, select: { balanceCents: true, updatedAt: true } }),
     prisma.walletTransaction.aggregate({
       where: { wallet: { eventId }, type: "SALE", status: "COMPLETED" },
+      _sum: { amountCents: true },
+    }),
+    prisma.walletTransaction.aggregate({
+      where: { wallet: { eventId }, type: "TICKET_CREDIT", status: "COMPLETED" },
       _sum: { amountCents: true },
     }),
     prisma.order.findMany({
@@ -172,6 +182,7 @@ export async function getReconciliationData(eventId: string, now: Date = new Dat
       .reduce((s, o) => s + o.totalCents, 0),
     unspentWalletBalanceCents: wallets.reduce((s, w) => s + w.balanceCents, 0),
     vendorSalesCents: vendorSales._sum.amountCents ?? 0,
+    ticketCreditIssuedCents: ticketCreditIssued._sum.amountCents ?? 0,
     netBreakageCents: wallets
       .filter((w) => w.balanceCents > 0 && w.updatedAt < breakageCutoff)
       .reduce((s, w) => s + w.balanceCents, 0),

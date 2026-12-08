@@ -7,7 +7,8 @@ import { getConferenceAnalyticsData } from "@/lib/conference-sessions-data";
 // (src/app/dashboard/events/[id]/sessions/page.tsx). Same access rule as
 // the timing dashboard beside it: any org member except GATE_CREW (their
 // surface is the session SCANNER, not this stats dashboard).
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

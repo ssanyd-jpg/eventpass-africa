@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { auth } from "@/auth";
+import { requireOrgFeature } from "@/lib/org-features";
 import { replyToSupportTicketAsOrganizer, resolveSupportTicket } from "@/lib/support-handlers";
 
 // OWNER or STAFF, not GATE_CREW — matches dashboard/customers/actions.ts's
@@ -12,6 +13,7 @@ async function requireViewer() {
   if (!session?.user?.id || session.user.organizationRole === "GATE_CREW") {
     throw new Error("Forbidden");
   }
+  await requireOrgFeature(session.user.organizationId, "support");
   return session;
 }
 

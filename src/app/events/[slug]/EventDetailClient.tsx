@@ -3,6 +3,7 @@
 import { Suspense, useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { signIn } from "next-auth/react";
 import Link from "next/link";
 import { db, newLocalId, type LocalTicketType } from "@/lib/db";
 import { queueOp, useOnlineStatus } from "@/lib/sync-engine";
@@ -11,6 +12,7 @@ import { useTranslation } from "@/lib/use-translation";
 import { formatCents, formatDateTime, generateTicketCode } from "@/lib/format";
 import QuestionFields from "@/components/QuestionFields";
 import Spinner from "@/components/Spinner";
+import { useSwipeBack } from "@/lib/use-swipe-gesture";
 
 // Session 27 — a client-safe copy of the same resolution rule as
 // currentPriceCents/nextTierInfo in src/lib/pricing.ts. Duplicated rather
@@ -34,12 +36,59 @@ function nextTierFor(tt: LocalTicketType): { priceCents: number; atQuantity: num
   return upcoming.length > 0 ? { priceCents: upcoming[0].priceCents, atQuantity: upcoming[0].fromQuantity } : null;
 }
 
+// HaloPesa/T-Pesa aren't available on Airpay Tanzania yet — confirmed by
+// Airpay support — so neither is offered here (see mapNetworkToBankcode in
+// src/lib/payments/airpay.ts).
 const NETWORKS = [
   { value: "MPESA", label: "M-Pesa" },
-  { value: "TIGO", label: "Tigo Pesa" },
+  { value: "TIGO", label: "Tigo Pesa / Mixx by Yas" },
   { value: "AIRTEL", label: "Airtel Money" },
-  { value: "HALOTEL", label: "HaloPesa" },
 ];
+
+const CHECKOUT_STEPS = [
+  { key: "select", label: "Select" },
+  { key: "questions", label: "Details" },
+  { key: "confirm", label: "Pay" },
+] as const;
+
+// Purely visual — the "questions" step is skipped entirely in the flow when
+// an event has no registration questions/waiver (see hasQuestionsStep), but
+// the indicator still shows all three dots for a consistent "3 steps" shape
+// rather than reflowing to 2.
+function CheckoutStepIndicator({ step }: { step: "select" | "questions" | "confirm" }) {
+  const currentIndex = CHECKOUT_STEPS.findIndex((s) => s.key === step);
+  return (
+    <div className="mb-5 flex items-center" aria-label="Checkout progress">
+      {CHECKOUT_STEPS.map((s, i) => {
+        const isDone = i < currentIndex;
+        const isActive = i === currentIndex;
+        return (
+          <div key={s.key} className="flex flex-1 items-center last:flex-none">
+            <div className="flex flex-col items-center gap-1">
+              <div
+                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-bold transition ${
+                  isDone
+                    ? "bg-accent text-background"
+                    : isActive
+                      ? "border-2 border-accent text-accent-hover"
+                      : "border border-border text-muted"
+                }`}
+              >
+                {isDone ? "✓" : i + 1}
+              </div>
+              <span className={`text-[11px] font-medium ${isActive ? "text-foreground" : "text-muted"}`}>
+                {s.label}
+              </span>
+            </div>
+            {i < CHECKOUT_STEPS.length - 1 && (
+              <div className={`mx-2 h-px flex-1 ${isDone ? "bg-accent" : "bg-border"}`} />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 // useSearchParams (for the waitlist purchase-link's ?waitlistEntryId=) needs
 // a Suspense boundary around its caller — same wrapping login/page.tsx uses.
@@ -108,6 +157,76 @@ function EventDetailContent() {
   const [phone, setPhone] = useState("");
   const [network, setNetwork] = useState(NETWORKS[0].value);
 
+  // Inline phone-OTP checkout signup — replaces the old redirect-to-/login
+  // gate (see placeOrder below) so an anonymous buyer never has to leave
+  // this page. buyerPhone is deliberately separate from `phone` above
+  // (that's the AIRPAY_ONLINE mobile-money number — a different concern
+  // that happens to also live on this same confirm step).
+  const [buyerName, setBuyerName] = useState("");
+  const [buyerEmail, setBuyerEmail] = useState("");
+  const [buyerPhone, setBuyerPhone] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpVerifying, setOtpVerifying] = useState(false);
+  const [otpError, setOtpError] = useState<string | null>(null);
+  const [otpErrorCode, setOtpErrorCode] = useState<string | null>(null);
+  const [resendAt, setResendAt] = useState(0);
+
+  async function sendOtp() {
+    setOtpSending(true);
+    setOtpError(null);
+    setOtpErrorCode(null);
+    const res = await fetch("/api/phone-otp/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: buyerPhone.trim() }),
+    });
+    setOtpSending(false);
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      setOtpError(data?.error ?? t("event.buyerSignupErrorRateLimited"));
+      return;
+    }
+    setCodeSent(true);
+    setResendAt(Date.now() + 60_000);
+  }
+
+  async function verifyOtp() {
+    setOtpVerifying(true);
+    setOtpError(null);
+    setOtpErrorCode(null);
+    const res = await signIn("buyer-otp", {
+      phone: buyerPhone.trim(),
+      code: otpCode.trim(),
+      name: buyerName.trim(),
+      email: buyerEmail.trim(),
+      redirect: false,
+    });
+    setOtpVerifying(false);
+    if (res?.error) {
+      setOtpErrorCode(res.code ?? null);
+      setOtpError(
+        res.code === "too_many_attempts"
+          ? t("event.buyerSignupErrorTooManyAttempts")
+          : res.code === "already_used"
+            ? t("event.buyerSignupErrorAlreadyUsed")
+            : res.code === "expired"
+              ? t("event.buyerSignupErrorExpired")
+              : res.code === "email_taken"
+                ? t("event.buyerSignupErrorEmailTaken")
+                : res.code === "account_has_password"
+                  ? t("event.buyerSignupErrorAccountHasPassword")
+                  : res.code === "rate_limited"
+                    ? t("event.buyerSignupErrorRateLimited")
+                    : t("event.buyerSignupErrorInvalidCode")
+      );
+      return;
+    }
+    // useAppSession()'s `user` updates reactively from here — NextAuth's
+    // SessionProvider re-renders in place, no navigation needed.
+  }
+
   // Session 13 — group/family checkout. One name per ticket being bought,
   // in the same order tickets get flattened below — kept in sync with
   // totalQty as the buyer adjusts quantities, preserving names already
@@ -123,8 +242,41 @@ function EventDetailContent() {
       .filter((s) => s.qty > 0);
   }, [event, quantities]);
 
+  // Session 41 — exhibitor/vendor-space booking tiers are more of the same
+  // event.ticketTypes array (see TicketType.kind's schema comment), so
+  // selection/totalCents/placeOrder above all already work on them
+  // unchanged. Only the "select" step's rendering needs to tell them apart:
+  // grouped by exhibitorZone into their own section, shown only when the
+  // organiser has turned booking on.
+  const generalTicketTypes = useMemo(
+    () => (event ? event.ticketTypes.filter((tt) => tt.kind !== "EXHIBITOR_SPACE") : []),
+    [event]
+  );
+  const exhibitorZones = useMemo(() => {
+    if (!event) return [] as Array<[string, LocalTicketType[]]>;
+    const byZone = new Map<string, LocalTicketType[]>();
+    for (const tt of event.ticketTypes) {
+      if (tt.kind !== "EXHIBITOR_SPACE") continue;
+      const zone = tt.exhibitorZone?.trim() || "Exhibitor spaces";
+      if (!byZone.has(zone)) byZone.set(zone, []);
+      byZone.get(zone)!.push(tt);
+    }
+    return Array.from(byZone.entries());
+  }, [event]);
+
   const totalCents = selection.reduce((sum, s) => sum + currentTierPriceCents(s.tt) * s.qty, 0);
   const totalQty = selection.reduce((sum, s) => sum + s.qty, 0);
+  // Session 41 — mirrors handleSellTickets' own mixed-cart rejection
+  // server-side; caught here too so the buyer sees why Continue is
+  // disabled instead of selecting both and only finding out at checkout.
+  const hasMixedCart =
+    selection.some((s) => s.tt.kind === "EXHIBITOR_SPACE") && selection.some((s) => s.tt.kind !== "EXHIBITOR_SPACE");
+  // No mobile money to collect when every selected ticket type is free —
+  // skip the payment step's network/phone fields and AirPay entirely, and
+  // go straight to a PAID order (see placeOrder below and handleSellTickets
+  // in sync-handlers.ts, which treats an omitted paymentMethod the same
+  // way: no charge attempt, instant PAID).
+  const isFreeOrder = totalCents === 0;
 
   // Padded/truncated to the current totalQty for rendering and validation —
   // memberNames itself only grows via setMemberName, so a quantity change
@@ -144,6 +296,16 @@ function EventDetailContent() {
   const hasQuestionsStep = registrationQuestions.length > 0 || !!event?.waiverText;
   const answersValid = registrationQuestions.every((q) => !q.required || (answers[q.id] ?? "").trim());
   const waiverOk = !event?.waiverText || waiverAccepted;
+
+  // Session E — edge-swipe to go back a checkout step (spec item 4), the
+  // same gesture the "Back" buttons on the questions/confirm steps already
+  // perform. Only armed past the first step — on "select" there's nothing
+  // to swipe back to within this flow, and it stays as ordinary page
+  // navigation there.
+  useSwipeBack(() => {
+    if (step === "questions") setStep("select");
+    else if (step === "confirm") setStep(hasQuestionsStep ? "questions" : "select");
+  }, step !== "select");
 
   if (events === undefined) {
     return (
@@ -172,10 +334,10 @@ function EventDetailContent() {
 
   async function placeOrder() {
     if (!event || event.status === "CANCELLED") return;
-    if (!user) {
-      router.push(`/login?callbackUrl=/events/${slug}`);
-      return;
-    }
+    // Defense-in-depth only — the Pay button is disabled whenever !user,
+    // signup now happens inline above via the phone-OTP panel rather than
+    // a redirect to /login.
+    if (!user) return;
     setPlacing(true);
 
     const clientId = newLocalId();
@@ -203,8 +365,9 @@ function EventDetailContent() {
       // Online buyers hold in PENDING until the Airpay STK push confirms
       // (see handleSellTickets/handleCheckOrderPaymentStatus); offline
       // buyers keep the original instant-PAID flow, deferred to organizer
-      // reconciliation via paymentMethod below.
-      status: online ? "PENDING" : "PAID",
+      // reconciliation via paymentMethod below. A free order skips payment
+      // entirely regardless of connectivity, so it's always instant-PAID too.
+      status: isFreeOrder ? "PAID" : online ? "PENDING" : "PAID",
       totalCents,
       currency: event.currency,
       createdAt: new Date().toISOString(),
@@ -232,9 +395,13 @@ function EventDetailContent() {
       // whole order with the server-authoritative, correctly discounted one
       // once sync succeeds.
       syncStatus: "pending" as const,
-      paymentMethod: online ? "AIRPAY_ONLINE" : "OFFLINE_DEFERRED",
+      paymentMethod: isFreeOrder ? null : online ? "AIRPAY_ONLINE" : "OFFLINE_DEFERRED",
       providerReference: null,
-      providerMessage: online ? "Awaiting payment confirmation on your phone." : "Purchased offline — payment collection deferred.",
+      providerMessage: isFreeOrder
+        ? "Free ticket — confirmed instantly."
+        : online
+          ? "Awaiting payment confirmation on your phone."
+          : "Purchased offline — payment collection deferred.",
     };
 
     await db.orders.put(order);
@@ -264,9 +431,12 @@ function EventDetailContent() {
       answers: registrationQuestions.map((q) => ({ questionId: q.id, value: answers[q.id] ?? "" })),
       waiverAccepted,
       discountCode: discountCode.trim() || undefined,
-      paymentMethod: online ? "AIRPAY_ONLINE" : "OFFLINE_DEFERRED",
-      phoneNumber: online ? phone.trim() : undefined,
-      mobileNetwork: online ? network : undefined,
+      // Omitted entirely for a free order — handleSellTickets treats a
+      // missing paymentMethod as the legacy no-charge path (instant PAID),
+      // so there's nothing to initiate and no phone/network to collect.
+      paymentMethod: isFreeOrder ? undefined : online ? "AIRPAY_ONLINE" : "OFFLINE_DEFERRED",
+      phoneNumber: isFreeOrder ? undefined : online ? phone.trim() : undefined,
+      mobileNetwork: isFreeOrder ? undefined : online ? network : undefined,
       group: isGroup
         ? { name: groupName.trim(), memberNames: displayedMemberNames.map((n) => n.trim()) }
         : undefined,
@@ -343,14 +513,15 @@ function EventDetailContent() {
         </div>
 
         {event.status === "CANCELLED" ? (
-          <div className="card h-fit p-5">
+          <div className="card h-fit p-5 lg:sticky lg:top-24 lg:self-start">
             <p className="font-semibold text-danger">{t("event.cancelledCardTitle")}</p>
             <p className="mt-2 text-sm text-muted">
               {t("event.cancelledCardBody")}
             </p>
           </div>
         ) : (
-        <div className="card h-fit p-5">
+        <div className="card h-fit p-5 lg:sticky lg:top-24 lg:self-start">
+          <CheckoutStepIndicator step={step} />
           {step === "select" && (
             <>
               <h2 className="mb-4 font-semibold">{t("event.selectTickets")}</h2>
@@ -381,29 +552,66 @@ function EventDetailContent() {
               )}
 
               <div className="space-y-4">
-                {event.ticketTypes.map((tt) => {
+                {generalTicketTypes.map((tt) => {
                   const remaining = tt.quantityTotal - tt.quantitySold;
+                  const isSoldOut = remaining <= 0;
+                  const isLowStock = !isSoldOut && tt.quantityTotal > 0 && remaining / tt.quantityTotal <= 0.2;
                   const qty = quantities[tt.id] ?? 0;
-                  const soldOutWithWaitlist = remaining <= 0 && event.waitlistEnabled;
+                  const soldOutWithWaitlist = isSoldOut && event.waitlistEnabled;
                   const currentPriceCents = currentTierPriceCents(tt);
                   const nextTier = nextTierFor(tt);
                   return (
-                    <div key={tt.id} className="border-b border-border pb-4 last:border-0 last:pb-0">
+                    <div
+                      key={tt.id}
+                      className={`border-b border-border pb-4 last:border-0 last:pb-0 ${isSoldOut ? "opacity-60" : ""}`}
+                    >
                       <div className="flex items-start justify-between gap-3">
                         <div>
-                          <p className="font-medium">{tt.name}</p>
+                          <div className="flex items-center gap-2">
+                            <p className="font-medium">{tt.name}</p>
+                            {isSoldOut && (
+                              <span className="pill border-danger/40 bg-danger/10 !py-0.5 text-[10px] text-danger">
+                                {t("event.soldOut")}
+                              </span>
+                            )}
+                            {isLowStock && (
+                              <span className="pill border-warn/40 bg-warn/10 !py-0.5 text-[10px] text-warn">
+                                Only {remaining} left
+                              </span>
+                            )}
+                          </div>
                           <p className="text-sm text-muted">{formatCents(currentPriceCents, event.currency)}</p>
+                          {!!tt.includedCreditCents && (
+                            <p className="text-xs text-ok">
+                              Includes {formatCents(tt.includedCreditCents, event.currency)} cashless credit
+                            </p>
+                          )}
                           {nextTier && (
                             <p className="text-xs text-accent-hover">
                               Price increases to {formatCents(nextTier.priceCents, event.currency)} after{" "}
                               {nextTier.atQuantity} tickets sold ({tt.quantitySold} sold so far)
                             </p>
                           )}
-                          <p className="text-xs text-muted">
-                            {remaining > 0 ? t("event.leftSuffix", { count: remaining }) : t("event.soldOut")}
-                          </p>
+                          {!isSoldOut && !isLowStock && (
+                            <p className="text-xs text-muted">{t("event.leftSuffix", { count: remaining })}</p>
+                          )}
+                          {!isSoldOut && tt.pricingStrategy === "FIXED" && (
+                            // Session 40 — chama-style group crowdfunding.
+                            // TIERED types are excluded here: a pool's
+                            // target price is frozen at creation and never
+                            // recomputed, so it can't safely track a price
+                            // that climbs as other sales push the tier up
+                            // while the pool is still filling (see
+                            // validateCanStartPool in src/lib/ticket-pool.ts).
+                            <Link
+                              href={`/account/pools?startTicketTypeId=${tt.id}`}
+                              className="text-xs font-medium text-accent-hover"
+                            >
+                              Start a group pool
+                            </Link>
+                          )}
                         </div>
-                        {!soldOutWithWaitlist && (
+                        {!soldOutWithWaitlist && !isSoldOut && (
                           <div className="flex items-center gap-2">
                             <button
                               className="btn-secondary h-8 w-8 !rounded-full !p-0"
@@ -475,6 +683,81 @@ function EventDetailContent() {
                 })}
               </div>
 
+              {event.exhibitorBookingEnabled && exhibitorZones.length > 0 && (
+                <div className="mt-6 border-t border-border pt-5">
+                  <h3 className="mb-1 font-semibold">Book exhibition space</h3>
+                  <p className="mb-4 text-xs text-muted">
+                    Self-service booth/table/stall booking — paid instantly, separate from your ticket(s) above.
+                  </p>
+                  <div className="space-y-5">
+                    {exhibitorZones.map(([zone, spaceTypes]) => (
+                      <div key={zone}>
+                        <p className="mb-2 text-sm font-medium">{zone}</p>
+                        <div className="space-y-3">
+                          {spaceTypes.map((tt) => {
+                            const remaining = tt.quantityTotal - tt.quantitySold;
+                            const isSoldOut = remaining <= 0;
+                            const qty = quantities[tt.id] ?? 0;
+                            return (
+                              <div
+                                key={tt.id}
+                                className={`rounded-lg border border-border p-3 ${isSoldOut ? "opacity-60" : ""}`}
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <div>
+                                    <div className="flex items-center gap-2">
+                                      <p className="font-medium">{tt.dimensionsLabel || tt.name}</p>
+                                      {isSoldOut && (
+                                        <span className="pill border-danger/40 bg-danger/10 !py-0.5 text-[10px] text-danger">
+                                          {t("event.soldOut")}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-sm text-muted">{formatCents(tt.priceCents, event.currency)}</p>
+                                    {!!tt.includedCreditCents && (
+                                      <p className="text-xs text-ok">
+                                        Includes {formatCents(tt.includedCreditCents, event.currency)} cashless credit
+                                      </p>
+                                    )}
+                                    {!isSoldOut && (
+                                      <p className="text-xs text-muted">{t("event.leftSuffix", { count: remaining })}</p>
+                                    )}
+                                    {!!tt.staffPassesPerSpace && (
+                                      <p className="text-xs text-muted">
+                                        +{tt.staffPassesPerSpace} exhibitor staff pass{tt.staffPassesPerSpace === 1 ? "" : "es"} included
+                                      </p>
+                                    )}
+                                  </div>
+                                  {!isSoldOut && (
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        className="btn-secondary h-8 w-8 !rounded-full !p-0"
+                                        disabled={qty <= 0}
+                                        onClick={() => setQty(tt.id, qty - 1, remaining)}
+                                      >
+                                        −
+                                      </button>
+                                      <span className="w-5 text-center text-sm">{qty}</span>
+                                      <button
+                                        className="btn-secondary h-8 w-8 !rounded-full !p-0"
+                                        disabled={remaining <= 0 || qty >= remaining}
+                                        onClick={() => setQty(tt.id, qty + 1, remaining)}
+                                      >
+                                        +
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {isGroup && totalQty > 0 && (
                 <div className="mt-5 border-t border-border pt-4">
                   <p className="label">{t("event.memberNamesLabel")}</p>
@@ -494,17 +777,30 @@ function EventDetailContent() {
                 </div>
               )}
 
-              <div className="mt-5 flex items-center justify-between text-sm">
-                <span className="text-muted">{t("event.total")}</span>
-                <span className="font-semibold">{formatCents(totalCents, event.currency)}</span>
+              {/* Sticky on mobile so Total + Continue stay reachable while
+                  scrolling a long ticket-type list, without needing a
+                  separate fixed-position bar (it un-sticks once the card
+                  itself scrolls out of view). Reverts to a plain static
+                  block from lg up, where the whole panel is already
+                  lg:sticky in the viewport. */}
+              <div className="sticky bottom-0 -mx-5 -mb-5 mt-5 border-t border-border bg-surface p-4 lg:static lg:mx-0 lg:mb-0 lg:border-0 lg:bg-transparent lg:p-0">
+                {hasMixedCart && (
+                  <p className="mb-2 text-xs text-danger">
+                    Exhibitor space bookings can&apos;t be combined with tickets in one order — book them separately.
+                  </p>
+                )}
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-muted">{t("event.total")}</span>
+                  <span className="font-semibold">{formatCents(totalCents, event.currency)}</span>
+                </div>
+                <button
+                  className="btn-primary mt-4 w-full"
+                  disabled={totalQty === 0 || !groupReady || hasMixedCart}
+                  onClick={() => setStep(hasQuestionsStep ? "questions" : "confirm")}
+                >
+                  {t("event.continue")}
+                </button>
               </div>
-              <button
-                className="btn-primary mt-4 w-full"
-                disabled={totalQty === 0 || !groupReady}
-                onClick={() => setStep(hasQuestionsStep ? "questions" : "confirm")}
-              >
-                {t("event.continue")}
-              </button>
             </>
           )}
 
@@ -536,7 +832,7 @@ function EventDetailContent() {
                 )}
               </div>
 
-              <div className="mt-4 flex gap-2">
+              <div className="sticky bottom-0 -mx-5 -mb-5 mt-4 flex gap-2 border-t border-border bg-surface p-4 lg:static lg:mx-0 lg:mb-0 lg:border-0 lg:bg-transparent lg:p-0">
                 <button className="btn-secondary flex-1" onClick={() => setStep("select")}>
                   {t("event.back")}
                 </button>
@@ -589,7 +885,7 @@ function EventDetailContent() {
                 </p>
               </div>
 
-              {online && (
+              {online && !isFreeOrder && (
                 <div className="mt-4 space-y-3">
                   <div>
                     <label className="label" htmlFor="network">{t("event.mobileNetworkLabel")}</label>
@@ -612,26 +908,128 @@ function EventDetailContent() {
                 </div>
               )}
 
-              <div className="mt-4 rounded-lg border border-border bg-surface2 p-3 text-xs text-muted">
-                {online ? t("event.onlinePaymentHint") : t("event.offlinePaymentHint")}
+              <div
+                className={`mt-4 flex items-start gap-2.5 rounded-lg border p-3 text-xs ${
+                  isFreeOrder || online ? "border-accent/40 bg-accent-soft text-foreground" : "border-border bg-surface2 text-muted"
+                }`}
+              >
+                {(isFreeOrder || online) && <span aria-hidden className="mt-0.5 text-base">{isFreeOrder ? "🎉" : "📲"}</span>}
+                <span>
+                  {isFreeOrder
+                    ? t("event.freeTicketHint")
+                    : online
+                      ? t("event.onlinePaymentHint")
+                      : t("event.offlinePaymentHint")}
+                </span>
               </div>
 
               {!user && (
-                <p className="mt-3 text-xs text-warn">
-                  {t("event.loginRequiredHint")}
-                </p>
+                <div className="mt-4 space-y-2 rounded-lg border border-border bg-surface2 p-3">
+                  <p className="text-sm font-medium">{t("event.buyerSignupHeading")}</p>
+
+                  {!codeSent && (
+                    <>
+                      <div>
+                        <label className="label" htmlFor="buyerName">{t("event.buyerSignupNameLabel")}</label>
+                        <input
+                          id="buyerName"
+                          className="input"
+                          value={buyerName}
+                          onChange={(e) => setBuyerName(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label className="label" htmlFor="buyerEmail">{t("event.buyerSignupEmailLabel")}</label>
+                        <input
+                          id="buyerEmail"
+                          type="email"
+                          className="input"
+                          value={buyerEmail}
+                          onChange={(e) => setBuyerEmail(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label className="label" htmlFor="buyerPhone">{t("event.buyerSignupPhoneLabel")}</label>
+                        <input
+                          id="buyerPhone"
+                          className="input"
+                          placeholder={t("event.buyerSignupPhonePlaceholder")}
+                          value={buyerPhone}
+                          onChange={(e) => setBuyerPhone(e.target.value)}
+                        />
+                      </div>
+                      {otpError && <p className="text-xs text-danger">{otpError}</p>}
+                      <button
+                        className="btn-primary w-full"
+                        disabled={otpSending || !buyerName.trim() || !buyerEmail.trim() || buyerPhone.trim().length < 6}
+                        onClick={sendOtp}
+                      >
+                        {otpSending ? t("event.buyerSignupSendingCode") : t("event.buyerSignupSendCode")}
+                      </button>
+                    </>
+                  )}
+
+                  {codeSent && (
+                    <>
+                      <p className="text-xs text-muted">
+                        {t("event.buyerSignupCodeSentHint", { phone: buyerPhone.trim() })}
+                      </p>
+                      <div>
+                        <label className="label" htmlFor="otpCode">{t("event.buyerSignupCodeLabel")}</label>
+                        <input
+                          id="otpCode"
+                          className="input"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={otpCode}
+                          onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ""))}
+                        />
+                      </div>
+                      {otpError && <p className="text-xs text-danger">{otpError}</p>}
+                      {otpErrorCode === "account_has_password" && (
+                        <Link href={`/login?callbackUrl=/events/${slug}`} className="text-xs text-accent underline">
+                          {t("event.buyerSignupLoginInstead")}
+                        </Link>
+                      )}
+                      <button
+                        className="btn-primary w-full"
+                        disabled={otpVerifying || otpCode.trim().length !== 6}
+                        onClick={verifyOtp}
+                      >
+                        {otpVerifying ? t("event.buyerSignupVerifying") : t("event.buyerSignupVerifyAndPay")}
+                      </button>
+                      <button
+                        className="w-full text-xs text-muted underline disabled:no-underline disabled:opacity-50"
+                        disabled={otpSending || Date.now() < resendAt}
+                        onClick={sendOtp}
+                      >
+                        {Date.now() < resendAt
+                          ? t("event.buyerSignupResendCooldown", { seconds: Math.ceil((resendAt - Date.now()) / 1000) })
+                          : t("event.buyerSignupResend")}
+                      </button>
+                    </>
+                  )}
+                </div>
               )}
 
-              <div className="mt-4 flex gap-2">
+              {/* Same sticky-while-in-view treatment as the select step's
+                  Total/Continue bar — keeps Back/Pay reachable on a long
+                  confirm panel (discount code + network + phone fields)
+                  without scrolling all the way down on mobile. */}
+              <div className="sticky bottom-0 -mx-5 -mb-5 mt-4 flex gap-2 border-t border-border bg-surface p-4 lg:static lg:mx-0 lg:mb-0 lg:border-0 lg:bg-transparent lg:p-0">
                 <button className="btn-secondary flex-1" onClick={() => setStep(hasQuestionsStep ? "questions" : "select")}>
                   {t("event.back")}
                 </button>
                 <button
                   className="btn-primary flex-1"
-                  disabled={placing || (online && phone.trim().length < 6)}
+                  disabled={placing || !user || (online && !isFreeOrder && phone.trim().length < 6)}
                   onClick={placeOrder}
                 >
-                  {placing ? t("event.placing") : user ? t("event.payAmount", { amount: formatCents(totalCents, event.currency) }) : t("event.loginToPay")}
+                  {placing
+                    ? t("event.placing")
+                    : isFreeOrder
+                      ? t("event.getFreeTicket")
+                      : t("event.payAmount", { amount: formatCents(totalCents, event.currency) })}
                 </button>
               </div>
             </>

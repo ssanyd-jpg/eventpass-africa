@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents } from "@/lib/format";
 import {
   trendWindowStart,
@@ -14,6 +15,7 @@ import {
   sponsorTapsBySponsor,
 } from "@/lib/analytics";
 import { getOrganizerAnalyticsData } from "@/lib/analytics-data";
+import { summarizeTransferVolume } from "@/lib/wallet-transfer";
 import { buildCsvDocument, centsToMajorUnits, type CsvSection } from "@/lib/csv";
 
 // A full (un-truncated) export of the organizer analytics dashboard's own
@@ -35,6 +37,9 @@ export async function GET() {
   if (session.user.organizationRole === "GATE_CREW") {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
   }
+  if (!(await orgHasFeature(session.user.organizationId, "analytics"))) {
+    return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });
+  }
 
   const { myEvents, revenueOrders, ticketTypes, tickets, vendors, wallets, walletTxs } =
     await getOrganizerAnalyticsData(session.user.organizationId);
@@ -51,6 +56,7 @@ export async function GET() {
   const vendorStats = summarizeVendors(vendors);
   const walletBalanceStats = summarizeWalletBalances(wallets);
   const walletActivityStats = summarizeWalletActivity(walletTxs);
+  const transferStats = summarizeTransferVolume(walletTxs);
   const vendorSpend = spendByVendor(walletTxs, EXPORT_LIMIT);
   const tapsBySponsor = sponsorTapsBySponsor(walletTxs, EXPORT_LIMIT);
 
@@ -117,6 +123,13 @@ export async function GET() {
           formatCents(cents, currency),
         ]),
         ["Wallet Count", "", walletBalanceStats.walletCount, ""],
+        ...Object.entries(transferStats.transferVolumeByCurrency).map(([currency, cents]) => [
+          "Wallet transfer volume",
+          currency,
+          centsToMajorUnits(cents),
+          formatCents(cents, currency),
+        ]),
+        ["Wallet Transfer Count", "", transferStats.transferCount, ""],
       ],
     },
     {

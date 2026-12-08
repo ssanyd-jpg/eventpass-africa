@@ -11,7 +11,8 @@ import { getVendorDashboardData } from "@/lib/vendor-dashboard-data";
 // a real value rather than trusting an unfiltered query. The actual data
 // query lives in getVendorDashboardData (src/lib/vendor-dashboard-data.ts),
 // split out so it's directly testable without going through auth().
-export async function GET(request: Request, { params }: { params: { vendorId: string } }) {
+export async function GET(request: Request, props: { params: Promise<{ vendorId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (session?.user?.role !== "VENDOR" || session.user.vendorId !== params.vendorId) {
     return NextResponse.json({ ok: false, reason: "FORBIDDEN" }, { status: 403 });

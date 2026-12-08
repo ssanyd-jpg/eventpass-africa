@@ -6,16 +6,22 @@ import type { EventType } from "@/lib/event-modes";
 export const EVENTS_PAGE_SIZE = 12;
 
 // Color-coded per the event type it represents — MARATHON/FOOTBALL/CONFERENCE/
-// GENERAL colors are the ones the product spec pinned down; CONCERT/FESTIVAL
-// get the two remaining unused hues so every EVENT_TYPES value has a badge.
+// GENERAL/FESTIVAL colors are the ones the product spec pinned down; CONCERT
+// gets the one remaining unused hue so every EVENT_TYPES value has a badge.
 export const EVENT_TYPE_BADGE_COLORS: Record<EventType, string> = {
   MARATHON: "border-teal-400/40 bg-teal-400/10 text-teal-600 dark:text-teal-300",
   FOOTBALL: "border-green-400/40 bg-green-400/10 text-green-600 dark:text-green-300",
   CONFERENCE: "border-blue-400/40 bg-blue-400/10 text-blue-600 dark:text-blue-300",
   GENERAL: "border-amber-400/40 bg-amber-400/10 text-amber-600 dark:text-amber-300",
-  CONCERT: "border-purple-400/40 bg-purple-400/10 text-purple-600 dark:text-purple-300",
-  FESTIVAL: "border-pink-400/40 bg-pink-400/10 text-pink-600 dark:text-pink-300",
+  FESTIVAL: "border-purple-400/40 bg-purple-400/10 text-purple-600 dark:text-purple-300",
+  CONCERT: "border-pink-400/40 bg-pink-400/10 text-pink-600 dark:text-pink-300",
+  MOUNTAIN_BIKE: "border-orange-400/40 bg-orange-400/10 text-orange-600 dark:text-orange-300",
 };
+
+// Sell-through ratio above which a still-available event counts as "selling
+// fast" — a nudge shown instead of (never alongside) the plain sold-out/free
+// badges, since a fully sold-out event has nothing left to feel urgent about.
+const SELLING_FAST_THRESHOLD = 0.7;
 
 export interface TicketTypePricing {
   priceCents: number;
@@ -27,6 +33,7 @@ export interface EventPricing {
   lowestPriceCents: number | null;
   soldOut: boolean;
   isFree: boolean;
+  sellingFast: boolean;
 }
 
 // Same lowest-price/sold-out logic as EventCard's client-side (Dexie) version
@@ -40,7 +47,11 @@ export function computeEventPricing(ticketTypes: TicketTypePricing[]): EventPric
   const soldOut =
     ticketTypes.length > 0 && ticketTypes.every((tt) => tt.quantitySold >= tt.quantityTotal);
   const isFree = ticketTypes.length > 0 && ticketTypes.every((tt) => tt.priceCents === 0);
-  return { lowestPriceCents, soldOut, isFree };
+  const totalCapacity = ticketTypes.reduce((sum, tt) => sum + tt.quantityTotal, 0);
+  const totalSold = ticketTypes.reduce((sum, tt) => sum + tt.quantitySold, 0);
+  const sellingFast =
+    !soldOut && totalCapacity > 0 && totalSold / totalCapacity >= SELLING_FAST_THRESHOLD;
+  return { lowestPriceCents, soldOut, isFree, sellingFast };
 }
 
 const publicEventSelect = {
@@ -55,7 +66,12 @@ const publicEventSelect = {
   eventType: true,
   currency: true,
   organization: { select: { name: true } },
-  ticketTypes: { select: { priceCents: true, quantityTotal: true, quantitySold: true } },
+  // Session 41 — scoped to consumer admission tiers only: an
+  // EXHIBITOR_SPACE/EXHIBITOR_STAFF_PASS row (see TicketType.kind's schema
+  // comment) would otherwise skew computeEventPricing's lowest-price/
+  // sold-out/selling-fast figures with booth pricing/inventory that has
+  // nothing to do with ticket availability.
+  ticketTypes: { where: { kind: "GENERAL" }, select: { priceCents: true, quantityTotal: true, quantitySold: true } },
 } as const;
 
 export interface PublicEventListItem {
@@ -78,6 +94,19 @@ function shapePublicEvent(event: {
 } & Omit<PublicEventListItem, "organizerName">): PublicEventListItem {
   const { organization, ...rest } = event;
   return { ...rest, organizerName: organization.name };
+}
+
+// The marketplace's "upcoming" cutoff for events with no explicit dateFrom —
+// the start of today, not this exact instant. Without this, an event whose
+// configured start time has ticked a few minutes into the past (a same-day
+// event once doors are open, or an organiser's own just-created test event)
+// silently disappears from search/browse/featured, which reads as "my event
+// doesn't exist" rather than "it already started." Only events from a prior
+// calendar day are genuinely treated as past.
+function startOfToday(now: Date): Date {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d;
 }
 
 export interface PublicEventsFilters {
@@ -108,7 +137,7 @@ export async function getPublicEvents(
   const page = Math.max(1, Math.floor(filters.page ?? 1));
 
   const startsAt: { gte: Date; lt?: Date } = {
-    gte: filters.dateFrom && new Date(filters.dateFrom) > now ? new Date(filters.dateFrom) : now,
+    gte: filters.dateFrom && new Date(filters.dateFrom) > now ? new Date(filters.dateFrom) : startOfToday(now),
   };
   if (filters.dateTo) {
     const end = new Date(filters.dateTo);
@@ -156,7 +185,7 @@ export async function getPublicEvents(
 // city filter's <select> without hardcoding a city list.
 export async function getPublicEventCities(now: Date = new Date()): Promise<string[]> {
   const rows = await prisma.event.findMany({
-    where: { status: "LIVE", startsAt: { gte: now } },
+    where: { status: "LIVE", startsAt: { gte: startOfToday(now) } },
     select: { city: true },
     distinct: ["city"],
     orderBy: { city: "asc" },
@@ -175,7 +204,7 @@ export interface FeaturedEvent extends PublicEventListItem {
 // LIVE events are ever candidates.
 export async function getFeaturedEvents(limit = 3, now: Date = new Date()): Promise<FeaturedEvent[]> {
   const events = await prisma.event.findMany({
-    where: { status: "LIVE", startsAt: { gte: now } },
+    where: { status: "LIVE", startsAt: { gte: startOfToday(now) } },
     select: publicEventSelect,
   });
 
@@ -221,7 +250,8 @@ export async function getPublicEventSeo(slug: string): Promise<PublicEventSeo | 
       currency: true,
       status: true,
       organization: { select: { name: true } },
-      ticketTypes: { select: { priceCents: true, quantityTotal: true, quantitySold: true } },
+      // Session 41 — see publicEventSelect's identical comment above.
+      ticketTypes: { where: { kind: "GENERAL" }, select: { priceCents: true, quantityTotal: true, quantitySold: true } },
     },
   });
   if (!event) return null;

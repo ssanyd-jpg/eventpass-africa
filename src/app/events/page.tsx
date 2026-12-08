@@ -1,7 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import PublicEventCard from "@/components/PublicEventCard";
+import SpotlightEventCard from "@/components/SpotlightEventCard";
+import FeaturedEventCard from "@/components/FeaturedEventCard";
+import WelcomeBanner from "@/components/WelcomeBanner";
+import OrganiserAreaNotice from "@/components/OrganiserAreaNotice";
+import EventTypeSelect from "./EventTypeSelect";
 import { getPublicEvents, getPublicEventCities } from "@/lib/marketplace";
+import { getActiveFeaturedListings } from "@/lib/chaap-ads";
 import { EVENT_TYPES, EVENT_MODE_CONFIG } from "@/lib/event-modes";
 
 export const metadata: Metadata = {
@@ -11,17 +17,19 @@ export const metadata: Metadata = {
 };
 
 interface EventsPageProps {
-  searchParams: {
+  searchParams: Promise<{
     page?: string;
     eventType?: string;
     city?: string;
     dateFrom?: string;
     dateTo?: string;
     search?: string;
-  };
+    notice?: string;
+  }>;
 }
 
-export default async function EventsPage({ searchParams: params }: EventsPageProps) {
+export default async function EventsPage(props: EventsPageProps) {
+  const params = await props.searchParams;
   const filters = {
     page: params.page ? Number(params.page) : 1,
     eventType: params.eventType || undefined,
@@ -40,6 +48,16 @@ export default async function EventsPage({ searchParams: params }: EventsPagePro
     filters.eventType || filters.city || filters.dateFrom || filters.dateTo || filters.search
   );
 
+  // Chaap Ads marketplace — paid placement only shows on the plain, page-1
+  // browse (no filters): a sponsored event from another city/type showing
+  // up inside someone's filtered search results would misrepresent their
+  // own filter, and "Regular events follow below as normal" (spec item 4)
+  // reads as describing that same unfiltered browse experience.
+  const showSponsored = page === 1 && !hasActiveFilters;
+  const { spotlight, featured } = showSponsored ? await getActiveFeaturedListings() : { spotlight: null, featured: [] };
+  const sponsoredEventIds = new Set([...(spotlight ? [spotlight.eventId] : []), ...featured.map((f) => f.eventId)]);
+  const regularEvents = sponsoredEventIds.size > 0 ? events.filter((e) => !sponsoredEventIds.has(e.id)) : events;
+
   function pageHref(targetPage: number) {
     const qs = new URLSearchParams();
     if (filters.eventType) qs.set("eventType", filters.eventType);
@@ -54,6 +72,9 @@ export default async function EventsPage({ searchParams: params }: EventsPagePro
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-16 pt-8 sm:px-6">
+      <WelcomeBanner expected="attendee" />
+      <OrganiserAreaNotice show={params.notice === "organiser-only"} />
+
       <div className="mb-8">
         <h1 className="text-2xl font-bold sm:text-3xl">Browse events</h1>
         <p className="mt-2 text-muted">
@@ -61,8 +82,11 @@ export default async function EventsPage({ searchParams: params }: EventsPagePro
         </p>
       </div>
 
-      <form method="GET" className="card mb-8 grid grid-cols-1 gap-4 p-5 sm:grid-cols-2 lg:grid-cols-5">
-        <div className="lg:col-span-2">
+      <form
+        method="GET"
+        className="card mb-8 grid grid-cols-1 gap-4 p-5 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(22rem,2fr)]"
+      >
+        <div>
           <label className="label" htmlFor="search">Search</label>
           <input
             id="search"
@@ -74,12 +98,15 @@ export default async function EventsPage({ searchParams: params }: EventsPagePro
         </div>
         <div>
           <label className="label" htmlFor="eventType">Event type</label>
-          <select id="eventType" name="eventType" defaultValue={filters.eventType ?? ""} className="input">
-            <option value="">All types</option>
-            {EVENT_TYPES.map((type) => (
-              <option key={type} value={type}>{EVENT_MODE_CONFIG[type].label}</option>
-            ))}
-          </select>
+          <EventTypeSelect
+            id="eventType"
+            name="eventType"
+            defaultValue={filters.eventType ?? ""}
+            options={[
+              { value: "", label: "All types" },
+              ...EVENT_TYPES.map((type) => ({ value: type, label: EVENT_MODE_CONFIG[type].label })),
+            ]}
+          />
         </div>
         <div>
           <label className="label" htmlFor="city">City</label>
@@ -90,17 +117,17 @@ export default async function EventsPage({ searchParams: params }: EventsPagePro
             ))}
           </select>
         </div>
-        <div className="flex gap-2">
-          <div className="flex-1">
+        <div className="flex flex-wrap gap-2">
+          <div className="min-w-0 flex-1 basis-[10.5rem]">
             <label className="label" htmlFor="dateFrom">From</label>
             <input id="dateFrom" type="date" name="dateFrom" defaultValue={filters.dateFrom ?? ""} className="input" />
           </div>
-          <div className="flex-1">
+          <div className="min-w-0 flex-1 basis-[10.5rem]">
             <label className="label" htmlFor="dateTo">To</label>
             <input id="dateTo" type="date" name="dateTo" defaultValue={filters.dateTo ?? ""} className="input" />
           </div>
         </div>
-        <div className="flex items-end gap-2 lg:col-span-5">
+        <div className="flex items-end gap-2 lg:col-span-full">
           <button type="submit" className="btn-primary">Apply filters</button>
           {hasActiveFilters && (
             <Link href="/events" className="btn-secondary">Clear</Link>
@@ -108,11 +135,38 @@ export default async function EventsPage({ searchParams: params }: EventsPagePro
         </div>
       </form>
 
-      {events.length === 0 ? (
-        <div className="card p-12 text-center text-muted">No events match your filters.</div>
+      {spotlight && <SpotlightEventCard listing={spotlight} />}
+      {featured.length > 0 && (
+        <div className="mb-8">
+          <h2 className="mb-3 text-sm font-semibold text-muted">Featured</h2>
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+            {featured.map((listing) => (
+              <FeaturedEventCard key={listing.listingId} listing={listing} />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {regularEvents.length === 0 ? (
+        hasActiveFilters ? (
+          <div className="card flex flex-col items-center gap-3 p-12 text-center">
+            <span aria-hidden className="text-5xl">🔍</span>
+            <p className="font-semibold">No events match your filters.</p>
+            <p className="text-sm text-muted">Try widening your search or clearing a filter.</p>
+            <Link href="/events" className="btn-secondary mt-2">Clear filters</Link>
+          </div>
+        ) : (
+          <div className="card flex flex-col items-center gap-3 p-12 text-center">
+            <span aria-hidden className="text-5xl">🎪</span>
+            <p className="font-semibold">No events yet — check back soon</p>
+            <p className="max-w-sm text-sm text-muted">
+              Organisers across East Africa are getting set up. New marathons, festivals, and shows will show up here as soon as they go live.
+            </p>
+          </div>
+        )
       ) : (
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
-          {events.map((event) => (
+          {regularEvents.map((event) => (
             <PublicEventCard key={event.id} event={event} />
           ))}
         </div>

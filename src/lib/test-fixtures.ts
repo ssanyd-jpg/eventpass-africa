@@ -18,9 +18,15 @@ export async function createTestUser(overrides: Partial<{ name: string; email: s
   });
 }
 
-export async function createTestOrganization(overrides: Partial<{ name: string }> = {}) {
+export async function createTestOrganization(
+  overrides: Partial<{ name: string; isFeatureRestricted: boolean; enabledFeatures: string[] }> = {}
+) {
   return prisma.organization.create({
-    data: { name: overrides.name ?? "Test Org" },
+    data: {
+      name: overrides.name ?? "Test Org",
+      isFeatureRestricted: overrides.isFeatureRestricted ?? false,
+      enabledFeatures: overrides.enabledFeatures ?? [],
+    },
   });
 }
 
@@ -39,12 +45,24 @@ export async function createTestEvent(
     // Session 27 — opt a fixture ticket type into dynamic pricing.
     pricingStrategy?: "FIXED" | "TIERED";
     pricingTiers?: Array<{ fromQuantity: number; priceCents: number; label?: string }>;
+    // Session 29 — opt a fixture ticket type into crowd-density monitoring.
+    physicalCapacity?: number;
+    // Session 41 — see TicketType.kind's schema comment.
+    kind?: "GENERAL" | "EXHIBITOR_SPACE" | "EXHIBITOR_STAFF_PASS";
+    exhibitorZone?: string;
+    dimensionsLabel?: string;
+    staffPassesPerSpace?: number;
+    // Fungible wallet credit bundled into this ticket type — see
+    // TicketType.includedCreditCents's schema comment.
+    includedCreditCents?: number;
   }> = [{ priceCents: 200000, quantityTotal: 10 }],
   currency = "TZS",
   vendorOptions: { vendorApplicationsOpen?: boolean; vendorStallFeeCents?: number } = {},
-  waiverText: string | null = null
+  waiverText: string | null = null,
+  // Session 41 — see Event.exhibitorBookingEnabled's schema comment.
+  exhibitorOptions: { exhibitorBookingEnabled?: boolean; exhibitorBookingCutoffHours?: number } = {}
 ) {
-  return prisma.event.create({
+  const event = await prisma.event.create({
     data: {
       slug: unique("event"),
       title: "Test Event",
@@ -59,6 +77,8 @@ export async function createTestEvent(
       vendorApplicationsOpen: vendorOptions.vendorApplicationsOpen ?? false,
       vendorStallFeeCents: vendorOptions.vendorStallFeeCents ?? 0,
       waiverText,
+      exhibitorBookingEnabled: exhibitorOptions.exhibitorBookingEnabled ?? false,
+      exhibitorBookingCutoffHours: exhibitorOptions.exhibitorBookingCutoffHours ?? 0,
       ticketTypes: {
         create: ticketTypes.map((tt) => ({
           name: tt.name ?? "General",
@@ -67,12 +87,44 @@ export async function createTestEvent(
           quantitySold: tt.quantitySold ?? 0,
           isFastTrack: tt.isFastTrack ?? false,
           pricingStrategy: tt.pricingStrategy ?? "FIXED",
+          physicalCapacity: tt.physicalCapacity ?? null,
+          kind: tt.kind ?? "GENERAL",
+          exhibitorZone: tt.exhibitorZone,
+          dimensionsLabel: tt.dimensionsLabel,
+          staffPassesPerSpace: tt.staffPassesPerSpace ?? 0,
+          includedCreditCents: tt.includedCreditCents ?? 0,
           pricingTiers: tt.pricingTiers
             ? { create: tt.pricingTiers.map((t) => ({ fromQuantity: t.fromQuantity, priceCents: t.priceCents, label: t.label })) }
             : undefined,
         })),
       },
     },
+    include: { ticketTypes: { include: { pricingTiers: true } } },
+  });
+
+  // Session 41 — wires up each EXHIBITOR_SPACE fixture row's companion by
+  // parentSpaceTicketTypeId after creation (can't self-reference within the
+  // nested create above), mirroring what handleEditEvent's
+  // upsertStaffPassCompanion does for real organiser-authored spaces.
+  for (let i = 0; i < ticketTypes.length; i++) {
+    const spec = ticketTypes[i];
+    if (spec.kind !== "EXHIBITOR_SPACE" || !spec.staffPassesPerSpace) continue;
+    const space = event.ticketTypes[i];
+    await prisma.ticketType.create({
+      data: {
+        eventId: event.id,
+        name: `${space.name} — Staff Pass`,
+        priceCents: 0,
+        quantityTotal: space.quantityTotal * spec.staffPassesPerSpace,
+        kind: "EXHIBITOR_STAFF_PASS",
+        exhibitorZone: spec.exhibitorZone,
+        parentSpaceTicketTypeId: space.id,
+      },
+    });
+  }
+
+  return prisma.event.findUniqueOrThrow({
+    where: { id: event.id },
     include: { ticketTypes: { include: { pricingTiers: true } } },
   });
 }

@@ -27,6 +27,9 @@ import {
   handleMarkOrderPaid,
   handleChargeWallet,
   handleSplitPayment,
+  handleChargeDirectSale,
+  handleCheckDirectSaleStatus,
+  handleCancelDirectSale,
   handleWithdrawWallet,
   handleApproveWithdrawal,
   handleRejectWithdrawal,
@@ -36,6 +39,7 @@ import {
   handleRecordSessionAttendance,
   handleCaptureExhibitorLead,
 } from "@/lib/sync-handlers";
+import { handleInitiateWalletTransfer, handleCompleteWalletTransfer } from "@/lib/wallet-transfer-handlers";
 import { isOpAllowedForRole } from "@/lib/access-control";
 import { logAudit, buildSyncAuditEntry } from "@/lib/audit";
 import { checkAndTrackDevice } from "@/lib/device-handlers";
@@ -168,8 +172,23 @@ export async function POST(request: Request) {
       case "SPLIT_PAYMENT":
         result = await handleSplitPayment(session.user.id, session.user.organizationId, body.payload);
         break;
+      case "CHARGE_DIRECT_SALE":
+        result = await handleChargeDirectSale(session.user.id, session.user.organizationId, body.payload);
+        break;
+      case "CHECK_DIRECT_SALE_STATUS":
+        result = await handleCheckDirectSaleStatus(body.payload);
+        break;
+      case "CANCEL_DIRECT_SALE":
+        result = await handleCancelDirectSale(session.user.id, body.payload);
+        break;
       case "WITHDRAW_WALLET":
         result = await handleWithdrawWallet(session.user.id, body.payload);
+        break;
+      case "INITIATE_WALLET_TRANSFER":
+        result = await handleInitiateWalletTransfer(session.user.id, body.payload);
+        break;
+      case "COMPLETE_WALLET_TRANSFER":
+        result = await handleCompleteWalletTransfer(session.user.id, body.payload);
         break;
       case "APPROVE_WITHDRAWAL":
         result = await handleApproveWithdrawal(session.user.id, session.user.organizationId, body.payload);

@@ -13,7 +13,7 @@ vi.mock("resend", () => ({
   }),
 }));
 
-import { sendEmail } from "@/lib/email";
+import { sendEmail, buildOrderConfirmationHtml } from "@/lib/email";
 
 describe("sendEmail", () => {
   const originalKey = process.env.RESEND_API_KEY;
@@ -76,5 +76,48 @@ describe("sendEmail", () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toBe("invalid domain");
+  });
+});
+
+describe("buildOrderConfirmationHtml", () => {
+  it("embeds a QR code image for every ticket code, including on a free (TZS 0) order", async () => {
+    const html = await buildOrderConfirmationHtml({
+      buyerName: "Asha Buyer",
+      eventTitle: "Community Fun Run",
+      totalFormatted: "TZS 0",
+      ticketCodes: ["FREE-00001", "FREE-00002"],
+    });
+
+    // One hosted QR <img> per ticket code — this is the "QR code" the
+    // bug report expects in every order confirmation, free orders included.
+    // Hosted (not a data: URI) because Gmail blocks inline base64 images.
+    expect(html.match(/<img src="[^"]*\/api\/tickets\/FREE-00001\/qr\.png"/g)).toHaveLength(1);
+    expect(html.match(/<img src="[^"]*\/api\/tickets\/FREE-00002\/qr\.png"/g)).toHaveLength(1);
+    expect(html).not.toContain("data:image/png;base64,");
+    expect(html).toContain("FREE-00001");
+    expect(html).toContain("FREE-00002");
+    expect(html).toContain("TZS 0");
+  });
+
+  it("omits the live-ticket link when viewLiveTicketUrl isn't given (non-rotating event)", async () => {
+    const html = await buildOrderConfirmationHtml({
+      buyerName: "Asha Buyer",
+      eventTitle: "Community Fun Run",
+      totalFormatted: "TZS 0",
+      ticketCodes: ["FREE-00001"],
+    });
+    expect(html).not.toContain("live ticket");
+  });
+
+  it("includes a live-ticket link when viewLiveTicketUrl is given (rotatingQrEnabled event)", async () => {
+    const html = await buildOrderConfirmationHtml({
+      buyerName: "Asha Buyer",
+      eventTitle: "Community Fun Run",
+      totalFormatted: "TZS 0",
+      ticketCodes: ["FREE-00001"],
+      viewLiveTicketUrl: "https://chaap.africa/orders/order-1",
+    });
+    expect(html).toContain('href="https://chaap.africa/orders/order-1"');
+    expect(html).toContain("live ticket");
   });
 });

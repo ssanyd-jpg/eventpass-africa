@@ -9,7 +9,8 @@ import { logIfSlow } from "@/lib/perf-log";
 // anything an order/account page would (email, phone, ticket price).
 // Timed (Session 22) — this is the one route in the app a large, anonymous,
 // non-organizer audience can hit directly and repeatedly.
-export async function GET(request: Request, { params }: { params: { slug: string } }) {
+export async function GET(request: Request, props: { params: Promise<{ slug: string }> }) {
+  const params = await props.params;
   const startedAt = Date.now();
   const ticketTypeId = new URL(request.url).searchParams.get("ticketTypeId") ?? undefined;
 

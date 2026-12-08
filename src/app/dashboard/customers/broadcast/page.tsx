@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
+import { orgHasFeature } from "@/lib/org-features";
 import BroadcastComposer from "./BroadcastComposer";
 
 // OWNER-only — consequential/spam-risk action, matches the gate pattern
@@ -19,6 +20,12 @@ export default async function BroadcastPage() {
         <p className="mt-10 font-semibold">Only the organization owner can send broadcasts.</p>
       </div>
     );
+  }
+  // customerCrm covers Broadcast too (see src/lib/org-features.ts) — same
+  // feature area as the rest of /dashboard/customers, just OWNER-gated on
+  // top of that for the spam-risk reason above.
+  if (!(await orgHasFeature(session.user.organizationId, "customerCrm"))) {
+    redirect("/dashboard/customers");
   }
 
   const events = await prisma.event.findMany({

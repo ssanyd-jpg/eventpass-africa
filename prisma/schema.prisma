@@ -16,31 +16,100 @@ model User {
   id           String   @id @default(cuid())
   name         String
   email        String   @unique
-  // Nullable — no signup flow collects this. Only ever set opportunistically
-  // when a buyer types one at AIRPAY_ONLINE checkout (see handleSellTickets),
-  // which is also the only source SMS notifications (order confirmation,
-  // wristband provisioning, low wallet balance) have to reach a user — see
-  // src/lib/sms.ts. A user who's never paid online has no phone on file, so
-  // those SMS sends are skipped for them, not an error.
-  phone        String?
-  passwordHash String
+  // Checkout contact number — set opportunistically when a buyer types one
+  // at AIRPAY_ONLINE checkout (see handleSellTickets), AND the sign-in
+  // identity key for inline phone-OTP checkout signup (see the
+  // "buyer-otp" provider in auth.ts and src/lib/phone-otp.ts). Unique so
+  // OTP can safely find-or-create by phone; handleSellTickets's write must
+  // tolerate a P2002 conflict rather than fail the charge over it.
+  phone        String?  @unique
+  // Nullable — an account created via phone-OTP has no password at all.
+  // Every bcrypt.compare(_, user.passwordHash) call site must null-check
+  // first: the "credentials" provider below, src/app/api/staff/login,
+  // and changePassword in src/app/account/settings/actions.ts.
+  passwordHash String?
   role         String   @default("USER")
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  organizationMembership OrganizationMembership?
-  sentInvites            OrganizationInvite[]     @relation("InvitedBy")
-  orders                 Order[]
-  passwordResetTokens    PasswordResetToken[]
-  vendorApplications     Vendor[]
-  wallets                Wallet[]
-  userSessions           UserSession[]
-  ticketTransfersSent    TicketTransfer[]         @relation("TicketTransfersSent")
-  floatDeclarationsAsOperator FloatDeclaration[]  @relation("FloatDeclarationOperator")
-  floatDeclarationsMade       FloatDeclaration[]  @relation("FloatDeclarationDeclaredBy")
-  eventForecastsSaved         EventForecast[]     @relation("EventForecastSavedBy")
-  ticketGroupsLed             TicketGroup[]       @relation("TicketGroupLead")
+  organizationMembership      OrganizationMembership?
+  sentInvites                 OrganizationInvite[]    @relation("InvitedBy")
+  orders                      Order[]
+  passwordResetTokens         PasswordResetToken[]
+  vendorApplications          Vendor[]
+  wallets                     Wallet[]
+  userSessions                UserSession[]
+  ticketTransfersSent         TicketTransfer[]        @relation("TicketTransfersSent")
+  floatDeclarationsAsOperator FloatDeclaration[]      @relation("FloatDeclarationOperator")
+  floatDeclarationsMade       FloatDeclaration[]      @relation("FloatDeclarationDeclaredBy")
+  eventForecastsSaved         EventForecast[]         @relation("EventForecastSavedBy")
+  ticketGroupsLed             TicketGroup[]           @relation("TicketGroupLead")
   waitlistEntries             WaitlistEntry[]
+  ticketListingsSold          TicketListing[]         @relation("TicketListingSeller")
+  ticketListingsBought        TicketListing[]         @relation("TicketListingBuyer")
+  loyaltyRedemptions          LoyaltyRedemption[]
+  directSaleTransactions      DirectSaleTransaction[]
+  ticketPoolsCreated          TicketPool[]            @relation("TicketPoolCreator")
+  ticketPoolsReceived         TicketPool[]            @relation("TicketPoolRecipient")
+  poolContributions           PoolContribution[]
+  ticketRecoverySessions      TicketRecoverySession[]
+}
+
+// 6-digit SMS OTP for inline buyer signup/sign-in at checkout (see
+// src/lib/phone-otp.ts and the "buyer-otp" provider in auth.ts). Not FK'd
+// to User — a code's phone may have no User yet; find-or-create happens
+// only after a successful verify, inside authorize(). Deliberately not
+// shaped like PasswordResetToken/the vendor/sponsor magic-link tables:
+// none of those track verification attempts, which is fine for a 32-byte
+// random token but not for a 6-digit, 1,000,000-possibility code.
+model PhoneVerificationCode {
+  id         String    @id @default(cuid())
+  phone      String
+  codeHash   String
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([phone, createdAt])
+}
+
+// Guest ticket recovery — see src/lib/ticket-recovery.ts. Distinct from
+// PhoneVerificationCode (which is phone-only and feeds full account
+// creation/login via buyer-otp) because this accepts email too and must
+// never grant anything beyond "view/resend this user's own orders" — see
+// TicketRecoverySession below for why that grant deliberately isn't a
+// NextAuth session.
+model TicketRecoveryCode {
+  id         String    @id @default(cuid())
+  identifier String // normalized phone (+255...) or lowercased email
+  channel    String // "SMS" | "EMAIL"
+  codeHash   String
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([identifier, createdAt])
+}
+
+// The post-verification access grant for guest ticket recovery. Deliberately
+// NOT a NextAuth session/JWT: that would carry id: User.id (unlike the
+// vendor/sponsor-magic-link sessions, whose ids come from tables disjoint
+// from User and so can never collide with one), which would satisfy every
+// `session?.user?.id`-only check in the app — including account deletion
+// (src/app/account/settings/actions.ts) — turning an intercepted SMS/email
+// code into a full account-takeover vector instead of read-only ticket
+// access. Resolved via a bespoke httpOnly cookie carrying the raw token;
+// only its sha256 hash is persisted here, same split as VendorMagicLinkToken.
+model TicketRecoverySession {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // Every user belongs to exactly one organization, always — registration
@@ -54,6 +123,60 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  // Session 39 — Case A organiser branding ("show MY brand to MY attendees",
+  // not the Tikafrica-style external white-label/reseller question, which is
+  // a separate, unresolved decision this doesn't depend on). All three
+  // nullable and independent: null means "use Chaap's default branding," so
+  // an organiser who never visits the branding settings screen sees exactly
+  // today's behavior. Plain columns rather than a separate
+  // OrganizationBranding model — true 1:1 attributes with no independent
+  // lifecycle of their own, same reasoning as `name` above.
+  // displayName is deliberately distinct from `name`: `name` is the
+  // organisation's own account/legal name (already shown as "hosted by" via
+  // organizerName on synced events); displayName is what replaces the word
+  // "Chaap" in attendee-facing copy, and an organiser may want those to
+  // differ (or set only one).
+  displayName   String?
+  // Public URL (Vercel Blob, same as event cover photos — see
+  // /api/upload) of an organiser-uploaded logo. Not yet rendered anywhere
+  // (see the branding investigation): the one attendee-facing surface that
+  // would show it, the shared Navbar, has no per-event/org context to key
+  // off at render time. Stored now so the settings screen has somewhere to
+  // save it; wiring up a rendering location is a follow-up.
+  logoUrl       String?
+  // Hex string (e.g. "#FF6A00"), validated at the settings form, not here.
+  // Same "stored but not yet rendered" status as logoUrl above.
+  brandColor    String?
+  // Set at registration based on which path the user picked ("Buy tickets
+  // & attend events" vs "Organise & manage events" — see
+  // src/app/register/page.tsx and src/lib/organizations.ts's
+  // createPersonalOrganization). Every user still gets exactly one personal
+  // org either way (see that file's own comment), but this makes "is this
+  // actually an attendee, not an organiser" an explicit, permanent fact
+  // rather than something inferred solely from "has this org ever created
+  // an event" (see isOrganiser in Navbar.tsx, which checks both).
+  isAttendeeOrg Boolean @default(false)
+
+  // White-label feature gating (the Tikafrica-style external reseller
+  // question flagged as unresolved above — now being resolved). Two fields,
+  // not one nullable array: Prisma scalar lists can't be nullable, so
+  // "unrestricted" has to be its own flag rather than enabledFeatures being
+  // null. isFeatureRestricted defaults to false, so every org that exists
+  // today — and every organizer signing up directly with Chaap, not through
+  // a white-label reseller — keeps full, unrestricted platform access with
+  // zero migration work; enabledFeatures is only ever consulted when this
+  // is true. When true, enabledFeatures is an allowlist (not a denylist) of
+  // feature keys from the closed set in src/lib/features.ts (plain strings,
+  // same "add a value, no migration" convention as MobileMoneyAccount.provider
+  // — a reseller contract changing shouldn't need a schema change). Must be
+  // enforced at each gated API route/handler via hasFeature(org, key), the
+  // same check regardless of whether the caller is the UI or a direct API
+  // call — hiding a nav item is not enforcement, since a client with their
+  // own branded frontend could otherwise call a disabled feature's endpoint
+  // directly.
+  isFeatureRestricted Boolean  @default(false)
+  enabledFeatures     String[] @default([])
+
   membership          OrganizationMembership[]
   invites             OrganizationInvite[]
   events              Event[]
@@ -65,6 +188,10 @@ model Organization {
   broadcasts          Broadcast[]
   credentials         Credential[]
   supportTickets      SupportTicket[]
+  loyaltyRewards      LoyaltyReward[]
+  seasonPasses        SeasonPass[]
+  featuredListings    FeaturedListing[]
+  adBroadcasts        AdBroadcast[]
 }
 
 // action is a closed set of accountability events for actions an
@@ -77,12 +204,12 @@ model Organization {
 // denormalized snapshot, same discipline as Order.currency/Vendor's fee
 // snapshot, so the list page never needs a join to render.
 model AuditLog {
-  id             String   @id @default(cuid())
-  action         String
-  summary        String
-  actorUserId    String
-  actorName      String
-  createdAt      DateTime @default(now())
+  id          String   @id @default(cuid())
+  action      String
+  summary     String
+  actorUserId String
+  actorName   String
+  createdAt   DateTime @default(now())
 
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -119,9 +246,9 @@ model Device {
 // Device.lastSeenByUserId: User is a platform-wide account with no org
 // ownership of its own, so this must never cascade with the User row.
 model CustomerNote {
-  id             String   @id @default(cuid())
-  body           String
-  createdAt      DateTime @default(now())
+  id        String   @id @default(cuid())
+  body      String
+  createdAt DateTime @default(now())
 
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -277,13 +404,20 @@ model Credential {
   vendorId String?
   vendor   Vendor? @relation(fields: [vendorId], references: [id], onDelete: Cascade)
 
-  chipTimes ChipTime[]
+  // Session 30 — a volunteer's wristband, resolved at scan time the same way
+  // a ticket/wallet/vendor credential is. Volunteer.wristbandCredentialId
+  // points the other way (see its own comment) purely for display.
+  volunteerId String?
+  volunteer   Volunteer? @relation(fields: [volunteerId], references: [id], onDelete: Cascade)
+
+  chipTimes          ChipTime[]
   sessionAttendances SessionAttendance[]
   exhibitorLeads     ExhibitorLead[]
 
   @@index([organizationId, ticketId])
   @@index([organizationId, walletId])
   @@index([organizationId, vendorId])
+  @@index([organizationId, volunteerId])
   @@index([organizationId, nfcUid])
   @@index([clientId])
 }
@@ -299,8 +433,8 @@ model RegistrationQuestion {
   id        String   @id @default(cuid())
   clientId  String?  @unique
   label     String
-  type      String   // TEXT | SELECT | CHECKBOX
-  options   String?  // comma-joined, SELECT only, e.g. "Small,Medium,Large"
+  type      String // TEXT | SELECT | CHECKBOX
+  options   String? // comma-joined, SELECT only, e.g. "Small,Medium,Large"
   required  Boolean  @default(false)
   sortOrder Int      @default(0)
   createdAt DateTime @default(now())
@@ -342,8 +476,8 @@ model SurveyQuestion {
   id        String   @id @default(cuid())
   clientId  String?  @unique
   label     String
-  type      String   // TEXT | SELECT | CHECKBOX
-  options   String?  // comma-joined, SELECT only
+  type      String // TEXT | SELECT | CHECKBOX
+  options   String? // comma-joined, SELECT only
   required  Boolean  @default(false)
   sortOrder Int      @default(0)
   createdAt DateTime @default(now())
@@ -454,7 +588,7 @@ model DiscountCode {
   id              String    @id @default(cuid())
   clientId        String?   @unique
   code            String
-  type            String    // PERCENT_OFF | FIXED_AMOUNT_OFF
+  type            String // PERCENT_OFF | FIXED_AMOUNT_OFF
   percentOff      Int?
   amountOffCents  Int?
   maxRedemptions  Int?
@@ -471,6 +605,17 @@ model DiscountCode {
   ticketType   TicketType @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
 
   orders Order[]
+
+  // Session 33 — set when this code was generated by a loyalty reward
+  // redemption (see redeemReward in src/lib/loyalty-rewards.ts) rather than
+  // hand-created by the organiser. Lets analytics/reporting tell the two
+  // apart without a naming convention on `code`. SetNull, not Cascade — a
+  // code an attendee already has is never yanked out from under them just
+  // because the reward it came from is edited later (rewards are never hard-
+  // deleted anyway, only deactivated — see LoyaltyReward.active).
+  loyaltyRewardId    String?
+  loyaltyReward      LoyaltyReward?      @relation(fields: [loyaltyRewardId], references: [id], onDelete: SetNull)
+  loyaltyRedemptions LoyaltyRedemption[]
 
   @@unique([eventId, code])
 }
@@ -499,6 +644,173 @@ model TicketTransfer {
   fromUser   User   @relation("TicketTransfersSent", fields: [fromUserId], references: [id], onDelete: Cascade)
 }
 
+// Written only on a RE-scan (ticket.checkedIn already true when handleCheckIn
+// runs) — the first, successful check-in isn't logged here, this is purely
+// the "same ticket code presented twice" fraud signal, the strongest live
+// indicator of a shared/screenshotted ticket. eventId is denormalized off
+// ticket.eventId so the live event dashboard can query by event without
+// joining through ticket on every page load.
+model TicketScanAttempt {
+  id              String   @id @default(cuid())
+  scannedByUserId String
+  scannedByName   String
+  deviceId        String?
+  createdAt       DateTime @default(now())
+
+  ticketId String
+  ticket   Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  eventId String
+
+  @@index([eventId, createdAt])
+  @@index([ticketId, createdAt])
+}
+
+// Session 32 — peer-to-peer ticket resale. status is ACTIVE | SOLD | CANCELLED
+// | EXPIRED (plain-string convention). ticketId is unique: a ticket has at
+// most ONE listing row for its whole life, and once that row is SOLD the
+// ticket can't be listed again (the row is the permanent record of that sale
+// and its commission). A CANCELLED/EXPIRED row is reused when the holder
+// lists the ticket again.
+//
+// Prices are minor units of `currency` (a snapshot of Event.currency).
+// originalPrice is the face value the ticket was bought at; askingPrice is
+// never above it (nor above Event.maxResalePrice) — see src/lib/resale.ts.
+//
+// Money: the buyer pays askingPrice through the payment provider to Chaap.
+// commissionAmount (5% of askingPrice, rounded) is Chaap's; sellerPayoutAmount
+// is what is owed to the seller. payoutStatus tracks that owed amount:
+// NONE (not sold) | PENDING (owed) | PAID_OUT.
+//
+// reservedByUserId/reservedUntil/paymentReference hold a listing for one buyer
+// while their mobile-money charge is awaiting confirmation, so two people
+// can't both pay for the same ticket. status stays ACTIVE during a reservation.
+model TicketListing {
+  id                 String    @id @default(cuid())
+  askingPrice        Int
+  originalPrice      Int
+  currency           String    @default("TZS")
+  status             String    @default("ACTIVE")
+  listedAt           DateTime  @default(now())
+  expiresAt          DateTime?
+  soldAt             DateTime?
+  commissionAmount   Int       @default(0)
+  sellerPayoutAmount Int       @default(0)
+  payoutStatus       String    @default("NONE")
+  reservedByUserId   String?
+  reservedUntil      DateTime?
+  paymentReference   String?
+
+  ticketId String @unique
+  ticket   Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  sellerId String
+  seller   User   @relation("TicketListingSeller", fields: [sellerId], references: [id])
+
+  buyerId String?
+  buyer   User?   @relation("TicketListingBuyer", fields: [buyerId], references: [id])
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id])
+
+  @@index([eventId, status])
+  @@index([sellerId])
+}
+
+// Session 33 — loyalty rewards redemption, built on top of the tier system
+// already computed in src/lib/loyalty.ts (NEW | REPEAT | VIP, purely from an
+// attendee's order count with one organiser — see that file's header). An
+// organiser defines rewards their attendees can redeem once they reach a
+// tier; this model is the reward's definition, LoyaltyRedemption below is
+// one attendee's claim on it. Never a real delete — an organiser retires a
+// reward by setting active=false, same convention as DiscountCode/Vendor.
+//
+// rewardType is DISCOUNT_CODE | FREE_TICKET | WALLET_CREDIT | CUSTOM
+// (plain-string convention, see MobileMoneyAccount.provider). value's unit
+// depends on rewardType: percentage points (1-100) for DISCOUNT_CODE, minor-
+// currency cents for WALLET_CREDIT, unused (0) for FREE_TICKET/CUSTOM — see
+// validateRewardValue in src/lib/loyalty-rewards-pricing.ts.
+//
+// eventId/ticketTypeId are required for DISCOUNT_CODE and FREE_TICKET only
+// (which event's ticket type the generated code/ticket draws from — an
+// organiser sets this when creating the reward, same as picking a ticket
+// type for a hand-made DiscountCode) and stay null for WALLET_CREDIT/CUSTOM,
+// which aren't tied to one event. requiredTier is the minimum tier: VIP-tier
+// attendees also qualify for NEW/REPEAT-tier rewards (see tierMeetsRequirement).
+model LoyaltyReward {
+  id            String    @id @default(cuid())
+  name          String
+  description   String    @default("")
+  rewardType    String
+  value         Int       @default(0)
+  requiredTier  String
+  stock         Int?
+  redeemedCount Int       @default(0)
+  active        Boolean   @default(true)
+  expiresAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  eventId String?
+  event   Event?  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  ticketTypeId String?
+  ticketType   TicketType? @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
+
+  redemptions   LoyaltyRedemption[]
+  discountCodes DiscountCode[]
+
+  @@index([organizationId, active])
+}
+
+// One attendee's claim on a LoyaltyReward. value is a snapshot of what was
+// actually given (percent/cents/0 — same unit as LoyaltyReward.value for
+// DISCOUNT_CODE/WALLET_CREDIT, but the ticket type's face value in cents for
+// FREE_TICKET), and tier snapshots which tier they redeemed at — both frozen
+// at redemption time so a later reward edit or the attendee crossing a tier
+// threshold afterward never rewrites history, same discipline as Order's
+// currency/waiverText snapshots. eventId is the event the redemption happened
+// in the context of (set for DISCOUNT_CODE/FREE_TICKET, null otherwise) —
+// SetNull, not Cascade: a redemption record outlives the event it referenced.
+// discountCodeId/walletTransactionId/ticketId point at whatever the delivery
+// actually created, so the attendee's redemption history and the organiser's
+// analytics can both show/link to it — see redeemReward in
+// src/lib/loyalty-rewards.ts.
+model LoyaltyRedemption {
+  id         String   @id @default(cuid())
+  redeemedAt DateTime @default(now())
+  value      Int
+  tier       String
+
+  rewardId String
+  reward   LoyaltyReward @relation(fields: [rewardId], references: [id], onDelete: Cascade)
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id])
+
+  eventId String?
+  event   Event?  @relation(fields: [eventId], references: [id], onDelete: SetNull)
+
+  discountCodeId String?
+  discountCode   DiscountCode? @relation(fields: [discountCodeId], references: [id], onDelete: SetNull)
+
+  walletTransactionId String?
+  walletTransaction   WalletTransaction? @relation(fields: [walletTransactionId], references: [id], onDelete: SetNull)
+
+  ticketId String?
+  ticket   Ticket? @relation(fields: [ticketId], references: [id], onDelete: SetNull)
+
+  // One redemption per attendee per reward (see redeemReward in
+  // src/lib/loyalty-rewards.ts) — a real DB constraint, not just an
+  // application check, so two concurrent redeem attempts can't both win.
+  @@unique([rewardId, userId])
+  @@index([rewardId])
+  @@index([userId])
+}
+
 // provider is one of: MPESA_TZ | TIGO_PESA | AIRTEL_MONEY | HALOPESA
 // (plain string rather than a Postgres enum, to keep adding a new provider
 // a data change instead of a migration)
@@ -517,20 +829,20 @@ model MobileMoneyAccount {
 }
 
 model Settlement {
-  id                String   @id @default(cuid())
-  periodStart       DateTime
-  periodEnd         DateTime
+  id               String    @id @default(cuid())
+  periodStart      DateTime
+  periodEnd        DateTime
   // A settlement only ever covers orders in one currency — runSettlement
   // groups an organization's unsettled orders by currency and creates one
   // settlement per group, so this never mixes amounts across currencies.
-  currency          String   @default("TZS")
-  grossCents        Int
-  platformFeeCents  Int
-  netCents          Int
-  status            String   @default("PENDING")
-  payoutReference   String?
-  createdAt         DateTime @default(now())
-  paidAt            DateTime?
+  currency         String    @default("TZS")
+  grossCents       Int
+  platformFeeCents Int
+  netCents         Int
+  status           String    @default("PENDING")
+  payoutReference  String?
+  createdAt        DateTime  @default(now())
+  paidAt           DateTime?
 
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id])
@@ -556,84 +868,153 @@ model SettlementItem {
 // browse but stay visible (badged) to the organization and existing ticket
 // holders.
 model Event {
-  id          String   @id @default(cuid())
-  clientId    String?  @unique
-  slug        String   @unique
-  title       String
-  description String
-  category    String
-  venue       String
-  city        String
-  startsAt    DateTime
+  id                         String    @id @default(cuid())
+  clientId                   String?   @unique
+  slug                       String    @unique
+  title                      String
+  description                String
+  category                   String
+  venue                      String
+  city                       String
+  startsAt                   DateTime
   // Optional end datetime (Session 11). null = not set — carry-over
   // eligibility then falls back to treating startsAt as the end, so a
   // single-day event still works with no end date entered. Used to decide
   // whether a PREVIOUS event has "ended" for wristband balance carry-over.
-  endsAt      DateTime?
-  imageUrl    String
-  status      String   @default("LIVE")
+  endsAt                     DateTime?
+  imageUrl                   String
+  status                     String    @default("LIVE")
   // Session 12 — GENERAL | MARATHON | CONFERENCE. Session 14 added FOOTBALL
   // (display-only distinction, no dedicated tooling — unlike MARATHON, see
   // below). Plain-string convention, same as every other enum-shaped field
   // in this schema (see MobileMoneyAccount.provider). MARATHON unlocks the
   // timing setup section on the event dashboard, the timing scanner, and
   // the public leaderboard.
-  eventType   String   @default("GENERAL")
+  eventType                  String    @default("GENERAL")
   // When the race officially started — set once via the "Start gun" action
   // (irreversible; see startGun in src/app/dashboard/events/[id]/timing/
   // actions.ts) and never null again afterward. Every ChipTime's
   // gunTimeOffsetSeconds is computed from this.
-  gunStartAt  DateTime?
+  gunStartAt                 DateTime?
   // Session 11: organiser opt-in, per event. When true, an attendee
   // registering a wallet here can carry over a positive balance from a
   // wallet they hold at an already-ended event by the same organisation
   // (see handleCarryOverWallet in src/lib/sync-handlers.ts).
-  carryOverEnabled Boolean @default(false)
+  carryOverEnabled           Boolean   @default(false)
   // ISO 4217 code. All ticket types on an event share its currency — see
   // CURRENCIES in src/lib/currency.ts for the supported set.
-  currency    String   @default("TZS")
+  currency                   String    @default("TZS")
   // 0 means no fee — vendors can still apply/be added, just with feeStatus NONE.
-  vendorApplicationsOpen Boolean @default(false)
-  vendorStallFeeCents    Int     @default(0)
+  vendorApplicationsOpen     Boolean   @default(false)
+  vendorStallFeeCents        Int       @default(0)
   // null = no waiver required for this event. Live, organizer-editable copy —
   // Order.waiverText snapshots the exact text a given buyer saw/agreed to at
   // purchase time, same reasoning Order.currency snapshots Event.currency.
-  waiverText  String?
+  waiverText                 String?
   // Session 26 — organiser opt-in for the sold-out waitlist. When true, a
   // ticket type with quantitySold >= quantityTotal shows "Join waitlist"
   // instead of "Sold out" on the public event page (see
   // EventDetailClient.tsx) and freed/added capacity notifies the next
   // WaitlistEntry in queue (see releaseWaitlistCapacity in
   // src/lib/waitlist.ts).
-  waitlistEnabled Boolean @default(false)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  waitlistEnabled            Boolean   @default(false)
+  // How many hours before startsAt the waitlist stops sending new "a spot
+  // opened up" notifications (see isWithinWaitlistCutoff in waitlist.ts) —
+  // an entry notified this close to the event might not have time to act
+  // on it. 0 disables the cutoff entirely. An entry this blocks stays
+  // WAITING (never expired) until sendWaitlistClosureNotifications tells it
+  // it's over once the event actually ends.
+  waitlistCutoffHours        Int       @default(24)
+  // Session 32 — organiser opt-in for peer-to-peer ticket resale (see
+  // TicketListing). Off by default. Resale is never above face value; when
+  // maxResalePrice is set it lowers that ceiling further (a cap on the
+  // asking price of any one ticket, in this event's currency's minor units).
+  // null = the face value of the ticket is the only cap.
+  resaleEnabled              Boolean   @default(false)
+  maxResalePrice             Int?
+  // Session 37 — organiser opt-in for peer-to-peer wallet transfers between
+  // wristband holders at this event (see WalletTransfer). Off by default.
+  transferEnabled            Boolean   @default(false)
+  // Chaap Ads marketplace — plain page-view counter for the public
+  // /events/[slug] page (see EventDetailPage), incremented on every load.
+  // Backs the "performance" figure on a FeaturedListing's history entry
+  // (src/lib/chaap-ads.ts) — good enough for that at-a-glance number; not a
+  // deduped/unique-visitor count.
+  viewCount                  Int       @default(0)
+  // Event WhatsApp group — Africa's Talking's WhatsApp API has no group
+  // creation endpoint (see src/lib/whatsapp.ts), so the organiser creates
+  // the group manually on their own phone and pastes the invite link here;
+  // Chaap's role is only ever relaying that link to opted-in attendees (see
+  // src/lib/whatsapp-group.ts). whatsappGroupLink null = not set up yet,
+  // even if whatsappGroupEnabled is true.
+  whatsappGroupEnabled       Boolean   @default(false)
+  whatsappGroupLink          String?
+  // Set once the post-event archive message has gone out (idempotency gate
+  // for sendGroupArchiveMessage) — never reset.
+  whatsappGroupArchivedAt    DateTime?
+  // Set when the organiser dismisses the "revoke your invite link" reminder
+  // banner on the event dashboard (see shouldShowRevokeBanner) — purely a
+  // UI acknowledgement, doesn't touch whatsappGroupLink itself.
+  whatsappGroupLinkRevokedAt DateTime?
+  // Organiser opt-in — when true, a ticket viewed in-app (TicketQr.tsx)
+  // shows a rotating freshness proof alongside the static code, refreshed
+  // every ~45s (see src/lib/ticket-rotation.ts). Off by default: a static
+  // QR/manually-typed code/emailed QR all keep working unchanged regardless
+  // of this flag — the rotating proof is an additive check handleCheckIn
+  // only applies when one is actually present in the scan payload.
+  rotatingQrEnabled          Boolean   @default(false)
+  // Session 41 — organiser opt-in for self-service exhibitor/vendor-space
+  // booking (distinct from the existing approval-gated vendorApplicationsOpen
+  // flow, which is untouched by this and keeps working independently). When
+  // true, the public event page renders a zone-grouped booking section for
+  // every TicketType with kind="EXHIBITOR_SPACE" (see EventDetailClient.tsx).
+  // Off by default: zero behavior change for any existing event.
+  exhibitorBookingEnabled    Boolean   @default(false)
+  // Hours before startsAt that self-service booking stops accepting new
+  // purchases against an EXHIBITOR_SPACE ticket type — same "0 disables the
+  // cutoff entirely" semantics as waitlistCutoffHours above. Enforced
+  // server-side in handleSellTickets, not just hidden client-side.
+  exhibitorBookingCutoffHours Int      @default(0)
+  createdAt                  DateTime  @default(now())
+  updatedAt                  DateTime  @updatedAt
 
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id])
 
-  ticketTypes           TicketType[]
-  orders                Order[]
-  tickets               Ticket[]
-  vendors               Vendor[]
-  sponsors              Sponsor[]
-  wallets               Wallet[]
-  broadcasts            Broadcast[]
-  registrationQuestions RegistrationQuestion[]
-  discountCodes         DiscountCode[]
-  supportTickets        SupportTicket[]
-  surveyQuestions       SurveyQuestion[]
-  floatDeclarations     FloatDeclaration[]
-  forecast              EventForecast?
-  timingPoints          TimingPoint[]
-  chipTimes             ChipTime[]
-  ticketGroups          TicketGroup[]
+  ticketListings         TicketListing[]
+  walletTransfers        WalletTransfer[]
+  ticketTypes            TicketType[]
+  orders                 Order[]
+  tickets                Ticket[]
+  vendors                Vendor[]
+  sponsors               Sponsor[]
+  wallets                Wallet[]
+  broadcasts             Broadcast[]
+  registrationQuestions  RegistrationQuestion[]
+  discountCodes          DiscountCode[]
+  supportTickets         SupportTicket[]
+  surveyQuestions        SurveyQuestion[]
+  floatDeclarations      FloatDeclaration[]
+  forecast               EventForecast?
+  timingPoints           TimingPoint[]
+  chipTimes              ChipTime[]
+  ticketGroups           TicketGroup[]
+  ticketPools            TicketPool[]
   // Session 19 — CONFERENCE-only, same "exists on every event, only
   // populated/used when eventType matches" convention as timingPoints above.
-  conferenceSessions    ConferenceSession[]
-  sessionAttendances    SessionAttendance[]
-  exhibitorLeads        ExhibitorLead[]
-  waitlistEntries       WaitlistEntry[]
+  conferenceSessions     ConferenceSession[]
+  sessionAttendances     SessionAttendance[]
+  exhibitorLeads         ExhibitorLead[]
+  waitlistEntries        WaitlistEntry[]
+  densityAlerts          DensityAlert[]
+  volunteers             Volunteer[]
+  loyaltyRewards         LoyaltyReward[]
+  loyaltyRedemptions     LoyaltyRedemption[]
+  // Session 28 — vendor terminal direct mobile money sales to a walk-up
+  // customer with no wristband (see DirectSaleTransaction below).
+  directSaleTransactions DirectSaleTransaction[]
+  seasonPassEvents       SeasonPassEvent[]
+  featuredListings       FeaturedListing[]
 
   // Session 25 — the public marketplace's one query (getPublicEvents/
   // getFeaturedEvents in src/lib/marketplace.ts) filters every request by
@@ -688,16 +1069,20 @@ model TicketGroup {
 // pace. isStart/isFinish flag the two points every other calculation
 // anchors on — gun time and finish ranking respectively.
 model TimingPoint {
-  id             String   @id @default(cuid())
-  clientId       String?  @unique
-  name           String
-  location       String   @default("")
-  sequenceOrder  Int
-  isStart        Boolean  @default(false)
-  isFinish       Boolean  @default(false)
-  distanceMeters Int?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  id                  String   @id @default(cuid())
+  clientId            String?  @unique
+  name                String
+  location            String   @default("")
+  sequenceOrder       Int
+  isStart             Boolean  @default(false)
+  isFinish            Boolean  @default(false)
+  distanceMeters      Int?
+  // MOUNTAIN_BIKE-only today (optional for every other event type): cumulative
+  // climb in meters up to this point on the course. Shown on the timing setup
+  // UI only for MOUNTAIN_BIKE events — see hasFeature/EVENT_MODE_CONFIG.
+  elevationGainMeters Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -716,17 +1101,26 @@ model TimingPoint {
 // (gunTimeOffsetSeconds, splitTimeSeconds, leaderboard ranking) is based on
 // recordedAt, never syncedAt, so a delayed sync never skews a result.
 model ChipTime {
-  id                    String    @id @default(cuid())
-  clientId              String?   @unique
-  recordedAt            DateTime
+  id                   String    @id @default(cuid())
+  clientId             String?   @unique
+  recordedAt           DateTime
   // null only when the event has no gunStartAt yet (race hasn't started —
   // shouldn't normally happen, since taps before the start gun aren't
   // meaningful, but never crashes on it).
-  gunTimeOffsetSeconds  Int?
+  gunTimeOffsetSeconds Int?
   // null at the course's first timing point (nothing before it to split
   // from), or if this athlete has no recorded tap at the previous point.
-  splitTimeSeconds      Int?
-  syncedAt              DateTime?
+  splitTimeSeconds     Int?
+  syncedAt             DateTime?
+  // Set only when this tap at the FINISH timing point records a
+  // did-not-finish rather than an actual finish (see the timing scanner's
+  // "Mark as DNF" flow in handleRecordChipTime) — one of "Mechanical",
+  // "Crash/Injury", "Time cutoff", "Withdrew". null for every normal tap.
+  // DNF detection elsewhere (countDNFs/getDNFs) still works unchanged —
+  // those infer DNF from "started but never tapped finish", which this
+  // doesn't replace: a dnfReason tap is itself a finish-point row, letting
+  // staff record WHY a rider stopped instead of just leaving them untapped.
+  dnfReason            String?
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -805,24 +1199,71 @@ model SessionAttendance {
 }
 
 model TicketType {
-  id            String   @id @default(cuid())
-  clientId      String?  @unique
-  name          String
-  description   String   @default("")
-  priceCents    Int
-  quantityTotal Int
-  quantitySold  Int      @default(0)
-  updatedAt     DateTime @updatedAt
+  id               String   @id @default(cuid())
+  clientId         String?  @unique
+  name             String
+  description      String   @default("")
+  priceCents       Int
+  quantityTotal    Int
+  quantitySold     Int      @default(0)
+  updatedAt        DateTime @updatedAt
   // Session 14 — explicit fast-track opt-in for the gate scanner's VIP
   // signal, independent of naming. A ticket type is also treated as VIP if
   // its name contains "VIP" (case-insensitive) — see isFastTrackTicketType
   // in src/lib/ticket-types.ts, the single source of truth for that OR.
-  isFastTrack Boolean @default(false)
+  isFastTrack      Boolean  @default(false)
   // Session 27 — FIXED (use priceCents as-is) | TIERED (use the highest
   // PricingTier whose fromQuantity has been reached — see getCurrentPrice in
   // src/lib/pricing.ts). Plain-string convention, same as every other
   // enum-shaped field in this schema (see MobileMoneyAccount.provider).
-  pricingStrategy String @default("FIXED")
+  pricingStrategy  String   @default("FIXED")
+  // Session 29 — the codebase has no separate zone/gate model, and a ticket
+  // type is already the closest existing "zone" concept (General Admission,
+  // VIP, Pitch-side, etc. each sell as their own ticket type and each
+  // attendee checks in against exactly one). physicalCapacity is the safe
+  // physical headcount for that zone, independent of quantityTotal (tickets
+  // sold) — a zone can be sold out on paper while still safely under
+  // capacity, or the reverse. null = no crowd-density monitoring for this
+  // ticket type (see checkDensityThresholds in src/lib/crowd-density.ts).
+  physicalCapacity Int?
+  // Session 41 — GENERAL (default, every existing row) | EXHIBITOR_SPACE (an
+  // organiser-authored, buyer-purchasable booth/table/stall tier, grouped
+  // for display by exhibitorZone) | EXHIBITOR_STAFF_PASS (a server-
+  // synthesized, zero-price companion row auto-managed alongside exactly
+  // one EXHIBITOR_SPACE row via parentSpaceTicketTypeId below — never
+  // created or edited directly by an organiser, and filtered out of every
+  // buyer-facing surface in shapeEvent). Plain-string convention, same as
+  // pricingStrategy above.
+  kind                    String      @default("GENERAL")
+  // Display grouping label for EXHIBITOR_SPACE rows only, e.g. "Food &
+  // Culinary Village" — the public page groups ticket types sharing a zone
+  // into one card. Named distinctly from physicalCapacity's "zone" language
+  // above (which is about check-in/crowd-density scoping, not display
+  // grouping) to avoid overloading the term. null/unused otherwise.
+  exhibitorZone           String?
+  // Display size/tier label for EXHIBITOR_SPACE rows only, e.g. "6m x 3m",
+  // "1 table" — shown instead of/alongside name on the booking card.
+  dimensionsLabel         String?
+  // EXHIBITOR_SPACE only: how many EXHIBITOR_STAFF_PASS tickets are
+  // auto-issued per unit purchased (see handleSellTickets's fan-out). 0 = no
+  // bundled passes. Kept in sync with the companion row's quantityTotal
+  // (quantityTotal * staffPassesPerSpace) by handleEditEvent.
+  staffPassesPerSpace     Int         @default(0)
+  // Fungible wallet credit bundled into this ticket type, e.g. "VIP ticket
+  // includes 15,000 TZS of cashless credit". Auto-credited to the buyer's
+  // event Wallet once their order resolves PAID/NEEDS_REVIEW (see
+  // handleSellTickets / handleCheckOrderPaymentStatus / handleMarkOrderPaid),
+  // multiplied by quantity purchased. Fungible only — merges into
+  // Wallet.balanceCents indistinguishably from top-ups/LOYALTY_CREDIT/etc;
+  // no per-vendor/per-item earmarking. 0 = no bundled credit (every existing
+  // row, unaffected). Never set on the EXHIBITOR_STAFF_PASS companion row.
+  includedCreditCents     Int         @default(0)
+  // Set only on the auto-managed EXHIBITOR_STAFF_PASS companion row,
+  // pointing back at the EXHIBITOR_SPACE row it's bundled with. @unique
+  // enforces at most one companion per space type.
+  parentSpaceTicketTypeId String?     @unique
+  parentSpaceTicketType   TicketType? @relation("SpaceStaffPassCompanion", fields: [parentSpaceTicketTypeId], references: [id], onDelete: Cascade)
+  staffPassTicketType     TicketType? @relation("SpaceStaffPassCompanion")
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -833,6 +1274,13 @@ model TicketType {
   discountCodes   DiscountCode[]
   waitlistEntries WaitlistEntry[]
   pricingTiers    PricingTier[]
+  loyaltyRewards  LoyaltyReward[]
+  ticketPools     TicketPool[]
+
+  // Session 41 — the public booking page and organiser analytics both
+  // filter/group by (eventId, kind); no index existed on kind at all before
+  // this (same reasoning as Event's own [status, startsAt] index above).
+  @@index([eventId, kind])
 }
 
 // Session 27 — one price step for a TIERED TicketType. fromQuantity is the
@@ -856,6 +1304,79 @@ model PricingTier {
   @@index([ticketTypeId])
 }
 
+// Session 29 — real-time crowd-density safety monitoring. zoneName is a
+// plain string snapshot of TicketType.name at trigger time (not a relation)
+// so a renamed/removed ticket type never orphans a past safety record —
+// same never-mutate-history discipline as Order.currency snapshotting
+// Event.currency. alertType is APPROACHING | AT_CAPACITY | OVERCROWDED,
+// plain-string convention (see MobileMoneyAccount.provider). Never deleted —
+// a permanent incident log, same append-only discipline as AuditLog.
+// resolvedBy is the resolving staff member's name, snapshotted the same way
+// AuditLog.actorName is; resolutionNote is the free-text reason they typed
+// (e.g. "Additional barriers added") — a separate field from `message`,
+// which is the original safety-alert text generated when the alert fired.
+model DensityAlert {
+  id             String    @id @default(cuid())
+  zoneName       String
+  alertType      String
+  triggeredAt    DateTime  @default(now())
+  resolvedAt     DateTime?
+  resolvedBy     String?
+  resolutionNote String?
+  message        String
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  // The live monitoring dashboard's two queries: "any unresolved alert for
+  // this zone right now" (checked every 30s poll) and "resolved alerts log"
+  // (rendered below the zone density section) both filter by eventId +
+  // resolvedAt.
+  @@index([eventId, resolvedAt])
+}
+
+// Session 30 — a person working an event in a non-attendee capacity (gate
+// crew, water station, medical, timing mat). zoneAccess is a comma-joined
+// String, not a native Postgres array — same reasoning already established
+// for RegistrationQuestion.options (see its own comment): this data has no
+// independent lifecycle of its own, so neither an array column nor a child
+// table earns its keep over a plain delimited string, split/joined in
+// application code (see src/lib/volunteers.ts).
+model Volunteer {
+  id                    String   @id @default(cuid())
+  name                  String
+  phone                 String
+  email                 String?
+  role                  String
+  shiftStart            DateTime
+  shiftEnd              DateTime
+  zoneAccess            String   @default("")
+  // INVITED | CONFIRMED | CHECKED_IN | NO_SHOW — plain-string convention,
+  // see MobileMoneyAccount.provider.
+  status                String   @default("INVITED")
+  // Denormalized pointer to the Credential created when this volunteer's
+  // wristband was provisioned (set once, alongside creating that row — see
+  // checkInVolunteer in src/lib/volunteers.ts). The actual scan-time lookup
+  // goes the other way, via Credential.volunteerId, mirroring
+  // Credential.ticketId/walletId/vendorId's own reverse-FK convention — this
+  // field exists only for the spec's literal "links to Credential" display
+  // need, same dual-field reasoning as DensityAlert.resolutionNote.
+  wristbandCredentialId String?
+  notes                 String?
+  createdAt             DateTime @default(now())
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  credentials Credential[]
+
+  // Live monitoring's assigned-vs-checked-in and no-show counts filter by
+  // eventId + status; wristband check-in and the volunteer portal both
+  // look a volunteer up by eventId + phone.
+  @@index([eventId, status])
+  @@index([eventId, phone])
+}
+
 // Session 26 — one guest or logged-in attendee waiting for a spot on a
 // sold-out ticket type. Queued per (eventId, ticketTypeId), not per event —
 // a sold-out General tier and an available VIP tier on the same event have
@@ -863,22 +1384,32 @@ model PricingTier {
 // (see the no-auth marketplace convention Session 25 established for the
 // public event pages this form lives on).
 model WaitlistEntry {
-  id    String  @id @default(cuid())
-  name  String
-  phone String
-  email String?
+  id            String    @id @default(cuid())
+  name          String
+  phone         String
+  email         String?
   // 1-based join order within (eventId, ticketTypeId) — assigned once at
   // creation from a running per-ticket-type count and never renumbered, so
   // it doubles as a stable "you are #N" display even after people ahead of
   // this entry convert or expire. See joinWaitlist in src/lib/waitlist.ts.
-  position Int
+  position      Int
   // WAITING (queued) -> NOTIFIED (a spot opened, 2h to buy — see
   // notifyWaitlistEntry) -> CONVERTED (bought before the window closed) or
   // EXPIRED (missed it, cascades to notify the next WAITING entry). Never
   // moves backward.
-  status     String    @default("WAITING")
-  notifiedAt DateTime?
-  createdAt  DateTime  @default(now())
+  status        String    @default("WAITING")
+  notifiedAt    DateTime?
+  // Set alongside status -> CONVERTED (see convertWaitlistEntry) — the
+  // purchase timestamp getWaitlistAnalytics needs to measure response time
+  // against notifiedAt.
+  convertedAt   DateTime?
+  // Set alongside status -> EXPIRED. "TIMEOUT" (missed the 2h purchase
+  // window — expireStaleWaitlistNotifications) or "EVENT_ENDED" (the event
+  // ended/was cancelled with this entry still WAITING —
+  // sendWaitlistClosureNotifications). getWaitlistAnalytics' offerExpired
+  // counts only the former — the latter never got an offer to miss.
+  expiredReason String?
+  createdAt     DateTime  @default(now())
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -897,19 +1428,19 @@ model WaitlistEntry {
 }
 
 model Order {
-  id         String   @id @default(cuid())
-  clientId   String?  @unique
-  status     String   @default("PAID")
-  totalCents Int
+  id                     String        @id @default(cuid())
+  clientId               String?       @unique
+  status                 String        @default("PAID")
+  totalCents             Int
   // Snapshot of the event's currency at purchase time (events can't change
   // currency once they have sales — see handleEditEvent).
-  currency   String   @default("TZS")
+  currency               String        @default("TZS")
   // Snapshot of Event.waiverText at purchase time — same "don't let a later
   // event edit change what a past buyer is shown as having agreed to"
   // discipline as currency/Vendor.stallFeeCents snapshotting Event fields.
   // null when the event had no waiver at purchase time.
-  waiverText       String?
-  waiverAcceptedAt DateTime?
+  waiverText             String?
+  waiverAcceptedAt       DateTime?
   // Snapshot discipline, same as currency/waiverText above: discountCodeText/
   // discountTicketTypeName record what was actually applied at purchase
   // time, so a later code edit/deactivation never changes a past receipt.
@@ -917,22 +1448,41 @@ model Order {
   // never-delete convention DiscountCode rows are never actually removed,
   // so in practice this stays populated whenever a code was applied.
   discountCodeId         String?
-  discountCode            DiscountCode? @relation(fields: [discountCodeId], references: [id])
-  discountCodeText        String?
-  discountTicketTypeName  String?
-  discountCents            Int      @default(0)
+  discountCode           DiscountCode? @relation(fields: [discountCodeId], references: [id])
+  discountCodeText       String?
+  discountTicketTypeName String?
+  discountCents          Int           @default(0)
+  // The mobile-money number checkout collected for an AIRPAY_ONLINE payment
+  // (same value sync-handlers.ts already opportunistically writes onto
+  // User.phone) — persisted per-order, not just overwritten on the user,
+  // so a purchase-velocity check (src/lib/purchase-velocity.ts) can look
+  // across orders instead of only each user's current phone. Nullable:
+  // only ever populated when checkout actually collected a phone.
+  buyerPhone             String?
   // Airpay real-payment collection (status can also be "PENDING" awaiting
   // STK-push confirmation, "PAYMENT_FAILED" if declined/timed out, or
   // "CANCELLED" if the buyer gave up waiting (see handleCancelPendingOrder)
   // — mirrors WalletTransaction.providerReference/providerMessage below).
-  // paymentMethod is "AIRPAY_ONLINE" | "OFFLINE_DEFERRED" | null (legacy/
-  // unspecified — an order created before this feature, or by a client
-  // that didn't opt into either path).
-  providerReference String?
-  providerMessage   String?
-  paymentMethod     String?
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  // "REVERSED" is a further-distinct terminal state from "REFUNDED": a
+  // chargeback AirPay itself reverses after the fact (see
+  // handlePaymentReversal in src/lib/payment-reversal.ts), not an
+  // organiser-initiated refund. handleCheckIn blocks on it exactly like
+  // REFUNDED — see its own comment for why no separate Ticket-level status
+  // exists for this.
+  // paymentMethod is "AIRPAY_ONLINE" | "OFFLINE_DEFERRED" | "POOL" (Session
+  // 40 — created by TicketPool conversion, see convertPoolToOrder in
+  // src/lib/ticket-pool.ts; totalCents was raised across N independent
+  // PoolContribution charges, not one AirPay order, so providerReference/
+  // airpayRef stay null here deliberately — nothing must ever resolve a
+  // single contributor's payment-reversal webhook back onto this order, see
+  // ticket-pool.ts's own header comment) | null (legacy/unspecified — an
+  // order created before this feature, or by a client that didn't opt into
+  // either path).
+  providerReference      String?
+  providerMessage        String?
+  paymentMethod          String?
+  createdAt              DateTime      @default(now())
+  updatedAt              DateTime      @updatedAt
 
   userId String
   user   User   @relation(fields: [userId], references: [id])
@@ -944,6 +1494,7 @@ model Order {
   tickets             Ticket[]
   settlementItems     SettlementItem[]
   registrationAnswers RegistrationAnswer[]
+  ticketPool          TicketPool?
 
   // Session 22 — every organizer analytics/live/customer-list query filters
   // by eventId (see getOrganizerAnalyticsData, getLiveEventData's sibling
@@ -954,8 +1505,8 @@ model Order {
 }
 
 model OrderItem {
-  id            String @id @default(cuid())
-  quantity      Int
+  id             String @id @default(cuid())
+  quantity       Int
   unitPriceCents Int
 
   orderId String
@@ -963,6 +1514,32 @@ model OrderItem {
 
   ticketTypeId String
   ticketType   TicketType @relation(fields: [ticketTypeId], references: [id])
+}
+
+// Marketing-site lead capture — POST /api/leads (public, unauthenticated;
+// that route's own CORS allow-list gates which origins may call it — see
+// its header comment). Platform-level, not organization-scoped: this is
+// chaap.africa's own marketing form, not an organiser's event. Plain-string
+// status, same no-native-enums convention as every other status-like field
+// in this schema (e.g. SupportTicket.status above) — triaged manually for
+// now, no dedicated admin UI yet.
+model MarketingLead {
+  id                 String   @id @default(cuid())
+  name               String
+  phone              String
+  email              String?
+  eventName          String?
+  // Free-text bucket label from the marketing site's own form. That form
+  // isn't part of this repo (yet), so its exact bucket values aren't known
+  // here — stored as whatever string the form sends, not constrained to a
+  // guessed closed set.
+  expectedAttendance String?
+  source             String   @default("website")
+  // NEW | CONTACTED | CONVERTED | DISMISSED.
+  status             String   @default("NEW")
+  createdAt          DateTime @default(now())
+
+  @@index([status, createdAt])
 }
 
 model RateLimitHit {
@@ -987,20 +1564,33 @@ model NotificationLog {
 }
 
 model Ticket {
-  id          String    @id @default(cuid())
-  clientId    String?   @unique
-  code        String    @unique
-  checkedIn   Boolean   @default(false)
-  checkedInAt DateTime?
+  id                        String    @id @default(cuid())
+  clientId                  String?   @unique
+  code                      String    @unique
+  checkedIn                 Boolean   @default(false)
+  checkedInAt               DateTime?
   // null = holder is the original buyer (order.userId). Set only by an
   // ACCEPTED TicketTransfer. Does NOT gate check-in — handleCheckIn only
   // ever checks ticket.code + scanning org; this field is purely about
   // whose account the ticket shows up in, never an access-control change
   // (anyone holding the code could already check in today regardless of
   // transfer).
-  currentHolderUserId String?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  currentHolderUserId       String?
+  // Set once the pre-event reminder (src/lib/reminders.ts) has gone out for
+  // this ticket's buyer, so a once-daily cron with a wide lookahead window
+  // never reminds the same ticket twice. null = not reminded yet.
+  reminderSentAt            DateTime?
+  // Event WhatsApp group (see Event.whatsappGroupEnabled/whatsappGroupLink
+  // and src/lib/whatsapp-group.ts). optedIn defaults false but is set true
+  // at creation time in handleSellTickets when the event already has the
+  // group feature on — "opted in" otherwise only changes via the
+  // attendee's own toggle (order confirmation page / account ticket page).
+  // inviteSentAt is the once-only send guard, same convention as
+  // reminderSentAt above.
+  whatsappGroupOptedIn      Boolean   @default(false)
+  whatsappGroupInviteSentAt DateTime?
+  createdAt                 DateTime  @default(now())
+  updatedAt                 DateTime  @updatedAt
 
   // Session 13 — set when this ticket was purchased as part of a group/
   // family checkout (see TicketGroup). groupMemberName is the individual
@@ -1020,8 +1610,11 @@ model Ticket {
   ticketTypeId String
   ticketType   TicketType @relation(fields: [ticketTypeId], references: [id])
 
-  credentials Credential[]
-  transfers   TicketTransfer[]
+  credentials        Credential[]
+  transfers          TicketTransfer[]
+  listing            TicketListing?
+  loyaltyRedemptions LoyaltyRedemption[]
+  scanAttempts       TicketScanAttempt[]
 
   // Session 22 — every analytics/live-monitoring fetcher (getLiveEventData,
   // getOrganizerAnalyticsData, getPlatformAnalyticsData) filters tickets by
@@ -1034,21 +1627,21 @@ model Ticket {
 // stallFeeCents/currency snapshot Event.vendorStallFeeCents/currency at
 // application time, same reasoning as Order.currency snapshotting Event.currency.
 model Vendor {
-  id            String    @id @default(cuid())
-  clientId      String?   @unique
-  name          String
-  category      String // Food | Merchandise | Services | Other
-  description   String    @default("")
-  contactEmail  String    @default("")
-  contactPhone  String    @default("")
-  status        String    @default("PENDING")
-  boothNumber   String?
-  stallFeeCents Int       @default(0)
-  currency      String    @default("TZS")
-  feeStatus     String    @default("NONE")
-  badgeCode     String?   @unique
-  checkedIn     Boolean   @default(false)
-  checkedInAt   DateTime?
+  id                    String    @id @default(cuid())
+  clientId              String?   @unique
+  name                  String
+  category              String // Food | Merchandise | Services | Other
+  description           String    @default("")
+  contactEmail          String    @default("")
+  contactPhone          String    @default("")
+  status                String    @default("PENDING")
+  boothNumber           String?
+  stallFeeCents         Int       @default(0)
+  currency              String    @default("TZS")
+  feeStatus             String    @default("NONE")
+  badgeCode             String?   @unique
+  checkedIn             Boolean   @default(false)
+  checkedInAt           DateTime?
   // Vendor-portal self-service settlement — PENDING | PROCESSING | SETTLED.
   // Entirely separate from Settlement/SettlementItem above: those settle the
   // ORGANIZER's ticket-order proceeds out to a mobile money account; this is
@@ -1062,8 +1655,8 @@ model Vendor {
   settlementStatus      String    @default("PENDING")
   settlementAmountCents Int       @default(0)
   settlementProcessedAt DateTime?
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -1071,10 +1664,10 @@ model Vendor {
   ownerUserId String?
   owner       User?   @relation(fields: [ownerUserId], references: [id])
 
-  walletSales      WalletTransaction[]
-  credentials      Credential[]
-  magicLinkTokens  VendorMagicLinkToken[]
-  exhibitorLeads   ExhibitorLead[]
+  walletSales     WalletTransaction[]
+  credentials     Credential[]
+  magicLinkTokens VendorMagicLinkToken[]
+  exhibitorLeads  ExhibitorLead[]
 }
 
 // Same hashed-token + expiry shape as PasswordResetToken/OrganizationInvite
@@ -1239,14 +1832,43 @@ model Wallet {
   credentials  Credential[]
   ticketGroup  TicketGroup?
 
+  // Session 37 — peer-to-peer transfers this wallet sent / received.
+  transfersSent     WalletTransfer[] @relation("WalletTransfersSent")
+  transfersReceived WalletTransfer[] @relation("WalletTransfersReceived")
+
   @@unique([eventId, ownerUserId])
 }
 
-// type is TOPUP | SALE | SPONSOR_TAP | WITHDRAWAL | CARRY_OVER. status is
-// PENDING | COMPLETED | FAILED (plain-string convention — see
+// type is TOPUP | SALE | SPONSOR_TAP | WITHDRAWAL | CARRY_OVER |
+// LOYALTY_CREDIT | TICKET_CREDIT | TRANSFER_OUT | TRANSFER_IN | POOL_REFUND
+// (Session 37 — a peer-to-peer WalletTransfer writes one of each, and the
+// row's `note` holds the OTHER party's first name for the history list).
+// status is PENDING | COMPLETED | FAILED (plain-string convention — see
 // MobileMoneyAccount.provider). Only TOPUP/WITHDRAWAL are ever PENDING
 // (waiting on an async mobile-money charge / an organiser payout review);
-// SALE/SPONSOR_TAP/CARRY_OVER always resolve synchronously.
+// SALE/SPONSOR_TAP/CARRY_OVER/POOL_REFUND/TICKET_CREDIT always resolve
+// synchronously.
+//
+// POOL_REFUND (Session 40) credits a contributor's wallet for an event when
+// their TicketPool contribution is refunded (the pool expired or was
+// cancelled — see refundContribution in src/lib/ticket-pool.ts). The money
+// was never in this wallet before (a pool contribution is its own direct
+// mobile-money charge straight into TicketPool.raisedCents, not routed
+// through the contributor's personal wallet — see ticket-pool.ts's header
+// comment), so unlike every other type here this one can be the FIRST
+// transaction a wallet ever has, and the wallet itself may have just been
+// auto-created for this refund (see findOrCreateWalletForRefund) if the
+// contributor never registered one for that event.
+//
+// TICKET_CREDIT credits the buyer's event wallet with the fungible credit
+// bundled into a purchased TicketType (see TicketType.includedCreditCents
+// and creditTicketBundledWallet in src/lib/sync-handlers.ts), once the
+// order resolves PAID/NEEDS_REVIEW. Like POOL_REFUND, this can be the FIRST
+// transaction a wallet ever has — the wallet is auto-created if the buyer
+// has never had one for that event. Once credited it is fully fungible with
+// every other balance source (spendable at any vendor, carries over like
+// any other balance) — sourceOrderId below is for traceability only, not a
+// spend-time restriction.
 //
 // CARRY_OVER (Session 11) is the one type where amountCents is signed: the
 // source wallet's row is negative (balance moved out), the destination
@@ -1259,9 +1881,9 @@ model WalletTransaction {
   clientId          String?  @unique
   type              String
   status            String   @default("COMPLETED")
-  amountCents       Int?     // null only for SPONSOR_TAP
+  amountCents       Int? // null only for SPONSOR_TAP
   currency          String   @default("TZS")
-  providerReference String?  // aggregator's merchant order id, for reconciliation
+  providerReference String? // aggregator's merchant order id, for reconciliation
   providerMessage   String?
   // Session 18 — set only once a TOPUP reaches COMPLETED (see
   // handleTopupWallet's instant-PAID branch and handleCheckTopupStatus's
@@ -1273,7 +1895,7 @@ model WalletTransaction {
   // this column existed — that's exactly the "exception" the AirPay
   // reconciliation report flags for manual review.
   airpayRef         String?
-  phoneNumber       String?  // TOPUP and WITHDRAWAL
+  phoneNumber       String? // TOPUP and WITHDRAWAL
   // WITHDRAWAL only — no real disbursement API exists, so the organizer
   // pays the buyer out manually (mobile money/cash) after approving the
   // request; they need to know which network to use. TOPUP's payload has
@@ -1288,7 +1910,7 @@ model WalletTransaction {
   // visible/exportable to the organizer, deliberately matching that same
   // posture rather than adding new linkage — a considered choice, not an
   // oversight (see the Sponsors lead-capture plan).
-  note              String?  // SPONSOR_TAP only
+  note              String? // SPONSOR_TAP only
   // SALE only — what was sold (staff-typed at the wallet charge terminal).
   // Nullable/optional so every pre-existing SALE row and every non-SALE type
   // parses fine with no value — see Session 8's vendor portal plan for why
@@ -1306,6 +1928,11 @@ model WalletTransaction {
   // rather than an NFC tap (no specific member's tag was read).
   spentByTicketId   String?
   spentByMemberName String?
+  // TICKET_CREDIT only — the Order whose purchase bundled this credit. A
+  // plain id (not a relation), same discipline as carryOverSourceWalletId:
+  // Order is never deleted, so this stays resolvable without a mandatory
+  // bidirectional relation just for traceability.
+  sourceOrderId     String?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -1326,8 +1953,10 @@ model WalletTransaction {
   campaignId String?
   campaign   SponsorCampaign? @relation(fields: [campaignId], references: [id])
 
-  @@index([sponsorId, type, createdAt])
+  loyaltyRedemptions LoyaltyRedemption[]
+
   @@unique([campaignId, walletId])
+  @@index([sponsorId, type, createdAt])
   // Session 22 — the ONLY existing index touching walletId is the
   // campaignId-first composite above, which is useless for a plain
   // walletId lookup (campaignId is null on nearly every row). Every wallet's
@@ -1336,6 +1965,214 @@ model WalletTransaction {
   // to Wallet through this column with no index to use — this was the
   // single least-indexed hot column in the schema.
   @@index([walletId, createdAt])
+}
+
+// Session 37 — peer-to-peer wallet transfer between two wristband holders at
+// the same event. method is NFC | CODE | PHONE (how the sender identified the
+// recipient); status is PENDING | COMPLETED | CANCELLED | EXPIRED — plain
+// strings, same convention as everything else here.
+//
+// A transfer is two-phase on purpose: initiateTransfer debits the sender (a
+// PENDING TRANSFER_OUT) and completeTransfer credits the recipient, so a
+// crash or a dropped connection between the two can never lose money — an
+// unfinished transfer expires after 15 minutes and refunds the sender.
+//
+// The CODE method starts from the RECIPIENT: "Receive transfer" creates a
+// row with a 6-digit transferCode and no sender or amount yet
+// (senderWalletId/amountCents null, status PENDING). The sender claims it
+// with a compare-and-swap, which fills both in — that is what makes a code
+// single-use. Every other method creates the row fully populated.
+//
+// senderTransactionId/recipientTransactionId are plain ids, not relations,
+// same discipline as WalletTransaction.spentByTicketId: the transactions are
+// never deleted independently of their wallet.
+model WalletTransfer {
+  id                     String    @id @default(cuid())
+  // Idempotency key. For a CODE transfer this is the RECIPIENT's key (the
+  // one that created the code); the sender's replay key lives on the
+  // TRANSFER_OUT WalletTransaction.clientId instead.
+  clientId               String?   @unique
+  method                 String
+  status                 String    @default("PENDING")
+  amountCents            Int?
+  currency               String    @default("TZS")
+  transferCode           String?
+  senderTransactionId    String?
+  recipientTransactionId String?
+  initiatedAt            DateTime  @default(now())
+  completedAt            DateTime?
+  expiresAt              DateTime
+
+  senderWalletId String?
+  senderWallet   Wallet? @relation("WalletTransfersSent", fields: [senderWalletId], references: [id], onDelete: Cascade)
+
+  recipientWalletId String
+  recipientWallet   Wallet @relation("WalletTransfersReceived", fields: [recipientWalletId], references: [id], onDelete: Cascade)
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, status])
+  @@index([transferCode, status])
+  @@index([status, expiresAt])
+  @@index([senderWalletId])
+  @@index([recipientWalletId])
+}
+
+// Session 40 — "chama"-style group crowdfunding toward ONE ticket purchase
+// (or a small same-type batch, see `quantity`), ahead of an event, instead
+// of one buyer paying full price alone. status is OPEN (accepting
+// contributions) | FUNDED (raisedCents just reached targetCents — a
+// transient state almost never observed outside the one settlement
+// transaction that both sets it and immediately attempts conversion, see
+// settlePoolContribution in src/lib/ticket-pool.ts) | CONVERTED (a real
+// Order+Ticket(s) exist — see resultingOrderId) | EXPIRED (expiresAt passed
+// before reaching target) | CANCELLED (reached target but could not
+// convert, see cancelReason, or the creator cancelled early). EXPIRED and
+// CANCELLED both trigger the identical refund-every-contributor path, which
+// credits each contributor's own event Wallet (never this pool directly —
+// see PoolContribution below). Plain-string convention, same as every other
+// status-shaped field in this schema (see MobileMoneyAccount.provider).
+//
+// v1 scope cut: only a FIXED pricingStrategy TicketType may be pooled (see
+// validateCanStartPool in ticket-pool.ts) — targetCents is a snapshot of
+// ticketType.priceCents * quantity taken at creation and never recomputed,
+// so a TIERED type whose price climbs while the pool fills can't silently
+// under-raise what the ticket actually costs at conversion time.
+model TicketPool {
+  id           String   @id @default(cuid())
+  clientId     String?  @unique
+  name         String?
+  status       String   @default("OPEN")
+  targetCents  Int
+  raisedCents  Int      @default(0)
+  currency     String   @default("TZS")
+  quantity     Int      @default(1)
+  expiresAt    DateTime
+  // SOLD_OUT_AT_CONVERSION | CREATOR_CANCELLED — null unless status is
+  // CANCELLED. Free-text reason, same discipline as
+  // WalletTransaction.providerMessage.
+  cancelReason String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  ticketTypeId String
+  ticketType   TicketType @relation(fields: [ticketTypeId], references: [id])
+
+  creatorUserId String
+  creator       User   @relation("TicketPoolCreator", fields: [creatorUserId], references: [id])
+
+  // Deliberately NOT guarded against creatorUserId === recipientUserId, and
+  // a contribution from either of them is allowed — unlike WalletTransfer's
+  // SELF_TRANSFER guard, pooling toward (or contributing to) your own
+  // ticket is the normal chama case, not an error.
+  recipientUserId String
+  recipient       User   @relation("TicketPoolRecipient", fields: [recipientUserId], references: [id])
+
+  // Set once, alongside status -> CONVERTED, inside the same transaction
+  // that creates the Order — never set any other way.
+  resultingOrderId String? @unique
+  resultingOrder   Order?  @relation(fields: [resultingOrderId], references: [id])
+
+  contributions PoolContribution[]
+
+  // /account/pools' three lists (created / contributing-to / received) and
+  // the expiry sweep's "every OPEN pool past expiresAt" query.
+  @@index([creatorUserId])
+  @@index([recipientUserId])
+  @@index([status, expiresAt])
+  @@index([eventId])
+}
+
+// One contributor's mobile-money charge toward a TicketPool — same
+// initiate-then-poll-or-sweep shape as WalletTransaction's TOPUP type (see
+// handleTopupWallet/handleCheckTopupStatus/pending-topups.ts), crediting a
+// TicketPool's raisedCents instead of a Wallet's balanceCents — a
+// contributor is never required to hold a Wallet for this event at all.
+// status is PENDING (STK push sent) | COMPLETED (confirmed PAID, credited
+// into the pool) | FAILED (declined — nothing credited) | REFUNDED (was
+// COMPLETED; the pool expired/was cancelled, or this contribution's charge
+// confirmed PAID after the pool was already full — see refundContribution —
+// and the amount was credited back to the contributor's own Wallet for this
+// event as a POOL_REFUND WalletTransaction, auto-creating that wallet if
+// they didn't already have one).
+model PoolContribution {
+  id                  String   @id @default(cuid())
+  clientId            String?  @unique
+  amountCents         Int
+  currency            String   @default("TZS")
+  status              String   @default("PENDING")
+  providerReference   String?
+  providerMessage     String?
+  airpayRef           String?
+  phoneNumber         String?
+  mobileNetwork       String?
+  // Set only once REFUNDED — the resulting POOL_REFUND WalletTransaction's
+  // id, plain scalar not a relation, same discipline as
+  // WalletTransaction.spentByTicketId.
+  refundTransactionId String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  poolId String
+  pool   TicketPool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+
+  contributorUserId String
+  contributor       User   @relation(fields: [contributorUserId], references: [id])
+
+  // The sweep's "COMPLETED contributions on an EXPIRED/CANCELLED pool still
+  // needing a refund" query, and a contributor's own "my contributions" list.
+  @@index([poolId, status])
+  @@index([contributorUserId])
+}
+
+// Session 28 — vendor terminal "Direct Sale": a mobile money charge to a
+// walk-up customer with no Chaap wristband at all, via an AirPay STK push.
+// Deliberately a standalone model, not a WalletTransaction — it never
+// touches Credential, Wallet, or WalletTransaction (there is no wallet to
+// credit/debit; the money goes straight from the customer's mobile money
+// account to the organiser via AirPay, same as an AIRPAY_ONLINE checkout).
+// status is PENDING | CONFIRMED | FAILED | CANCELLED (plain-string
+// convention — see MobileMoneyAccount.provider). There is no persisted
+// EXPIRED status: a poll timeout is a client-side display state only (the
+// terminal's own local "taking too long, retry?" banner), never written
+// back here — the AirPay charge may still resolve after the terminal gives
+// up waiting, same discipline OrderConfirmation.tsx's pollTimedOut already
+// uses for checkout orders (see its own header comment).
+// mobileNetwork is also a
+// plain string (MPESA | TIGO | AIRTEL | HALOTEL), same as
+// WalletTransaction.mobileNetwork — this codebase has no Prisma enum
+// anywhere in this schema (see that field's own comment), so this
+// deliberately doesn't introduce the first one.
+model DirectSaleTransaction {
+  id                String    @id @default(cuid())
+  clientId          String?   @unique
+  amountCents       Int
+  currency          String    @default("TZS")
+  customerPhone     String
+  mobileNetwork     String
+  // Set only once CONFIRMED (poll-resolved or instant), never at
+  // initiation — same discipline as WalletTransaction.airpayRef.
+  airpayRef         String?
+  providerReference String? // Chaap's own merchant order id, set at initiation
+  providerMessage   String?
+  status            String    @default("PENDING")
+  item              String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  resolvedAt        DateTime?
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  vendorUserId String
+  vendorUser   User   @relation(fields: [vendorUserId], references: [id])
+
+  @@index([eventId, createdAt])
+  @@index([vendorUserId, createdAt])
 }
 
 // End-of-event cash float reconciliation (Session 9). One row per staff
@@ -1352,7 +2189,7 @@ model WalletTransaction {
 // system recorded). status is BALANCED | MINOR_VARIANCE | INVESTIGATE,
 // classified against a TZS 5,000 threshold (see classifyVariance).
 model FloatDeclaration {
-  id                 String   @id @default(cuid())
+  id                  String   @id @default(cuid())
   declaredAmountCents Int
   varianceCents       Int
   status              String
@@ -1387,8 +2224,8 @@ model EventForecast {
   id                   String   @id @default(cuid())
   expectedAttendance   Int
   cashlessAdoptionRate Float
-  avgSpendCents         Int
-  durationDays          Int      @default(1)
+  avgSpendCents        Int
+  durationDays         Int      @default(1)
   savedAt              DateTime @default(now())
 
   eventId String @unique
@@ -1396,4 +2233,142 @@ model EventForecast {
 
   savedByUserId String
   savedBy       User   @relation("EventForecastSavedBy", fields: [savedByUserId], references: [id])
+}
+
+// Season ticket / membership management — an organisation-level pass valid
+// across a set of that organisation's own events (e.g. a football club's
+// home matches for a season), distinct from a single event's ticket types.
+// status is DRAFT (not yet purchasable) | ACTIVE | EXPIRED, same plain-string
+// "enum" convention as every other status field in this schema (see
+// MobileMoneyAccount.provider). price/autoRenewPrice are cents, same
+// convention as TicketType.priceCents; autoRenewPrice null means renewal (if
+// enabled) charges the same as `price`.
+model SeasonPass {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  price       Int
+  currency    String   @default("TZS")
+  startDate   DateTime
+  endDate     DateTime
+  maxHolders  Int?
+  status      String   @default("DRAFT")
+
+  autoRenewEnabled Boolean @default(false)
+  autoRenewPrice   Int?
+
+  createdAt DateTime @default(now())
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  holders SeasonPassHolder[]
+  events  SeasonPassEvent[]
+
+  @@index([organizationId])
+  @@index([autoRenewEnabled, endDate])
+}
+
+// One holder of one SeasonPass. userId/credentialId are deliberately plain
+// (unrelated) scalar columns rather than Prisma relations — a soft
+// reference, same "id column with no @relation" choice this schema already
+// makes elsewhere for cross-cutting free-text ids — so this feature never
+// needs to touch the User or Credential models. credentialId is the
+// holder's wristband (one wristband valid for every event the pass covers,
+// unlike a per-event Credential); null until it's provisioned.
+// renewalStatus is ACTIVE (current, not yet offered a renewal) |
+// RENEWAL_OFFERED | RENEWAL_CONFIRMED | RENEWAL_DECLINED | EXPIRED.
+model SeasonPassHolder {
+  id    String  @id @default(cuid())
+  name  String
+  phone String
+  email String?
+
+  purchasedAt DateTime @default(now())
+
+  renewalStatus      String    @default("ACTIVE")
+  renewalOfferedAt   DateTime?
+  renewalConfirmedAt DateTime?
+  // Unique, one-time-use link token for the /renew/[token] page — see
+  // sendRenewalOffer/processRenewal in src/lib/season-renewal.ts.
+  renewalToken       String?   @unique
+
+  seasonPassId String
+  seasonPass   SeasonPass @relation(fields: [seasonPassId], references: [id])
+
+  userId       String?
+  credentialId String? @unique
+
+  @@index([seasonPassId])
+  @@index([renewalStatus])
+}
+
+// Links a SeasonPass to one specific Event it covers (e.g. one home match) —
+// a season pass holder gets gate entry to every Event linked here (see
+// isSeasonPassHolder in src/lib/season-pass.ts).
+model SeasonPassEvent {
+  id String @id @default(cuid())
+
+  seasonPassId String
+  seasonPass   SeasonPass @relation(fields: [seasonPassId], references: [id])
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id])
+
+  @@unique([seasonPassId, eventId])
+}
+
+// Chaap Ads marketplace — paid placement on the public /events listing
+// (src/lib/chaap-ads.ts). eventId is deliberately NOT @unique: the spec's
+// "one active listing per event" is an at-a-time rule enforced in
+// createFeaturedListing (an ACTIVE-status check before creating), not an
+// ever-once-per-event rule — a hard unique constraint here would make an
+// event's FIRST listing (once it ends up EXPIRED) the only one it could
+// ever have, which directly contradicts item 5's "listing history" of past
+// listings for the same event.
+model FeaturedListing {
+  id              String   @id @default(cuid())
+  tier            String // FEATURED | SPOTLIGHT
+  startDate       DateTime
+  endDate         DateTime
+  amountPaidCents Int
+  currency        String   @default("TZS")
+  status          String   @default("ACTIVE") // ACTIVE | EXPIRED | CANCELLED
+  createdAt       DateTime @default(now())
+
+  eventId String
+  event   Event  @relation(fields: [eventId], references: [id])
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // getActiveFeaturedListings' one query (status="ACTIVE") and
+  // expireListings' sweep (status="ACTIVE" AND endDate < now) both filter
+  // on exactly this pair.
+  @@index([status, endDate])
+  @@index([eventId, status])
+  @@index([organizationId, createdAt])
+}
+
+// Chaap Ads marketplace — organiser-paid WhatsApp broadcast to previous
+// Chaap attendees across the WHOLE platform (matched by event type), not
+// just this organiser's own past buyers — that platform-wide reach is the
+// paid product's actual value, distinct from the free, own-event-only
+// Broadcast model above (see dashboard/customers/broadcast).
+model AdBroadcast {
+  id               String    @id @default(cuid())
+  message          String
+  targetEventTypes String[]  @default([]) // empty = all event types
+  scheduledAt      DateTime
+  sentAt           DateTime?
+  recipientCount   Int       @default(0)
+  amountPaidCents  Int
+  currency         String    @default("TZS")
+  status           String    @default("SCHEDULED") // SCHEDULED | SENT | CANCELLED
+  createdAt        DateTime  @default(now())
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, createdAt])
 }

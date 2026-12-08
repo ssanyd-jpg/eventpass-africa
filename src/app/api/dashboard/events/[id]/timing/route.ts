@@ -7,7 +7,8 @@ import { getTimingDashboardData } from "@/lib/timing-data";
 // timing/page.tsx). Same access rule as reconciliation/forecast: any org
 // member except GATE_CREW (their surface is the timing SCANNER, not this
 // stats dashboard), then the event must belong to the caller's org.
-export async function GET(_request: Request, { params }: { params: { id: string } }) {
+export async function GET(_request: Request, props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ ok: false, reason: "UNAUTHENTICATED" }, { status: 401 });

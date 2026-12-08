@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { auth } from "@/auth";
 import { addCustomerNoteById } from "@/lib/crm-handlers";
 import { logAudit } from "@/lib/audit";
+import { requireOrgFeature } from "@/lib/org-features";
 import { replaceTicketCode as replaceTicketCodeById, replaceWalletCode as replaceWalletCodeById } from "@/lib/credential-handlers";
 
 // OWNER or STAFF, not GATE_CREW — matches this page's own view gate
@@ -14,6 +15,7 @@ async function requireViewer() {
   if (!session?.user?.id || session.user.organizationRole === "GATE_CREW") {
     throw new Error("Forbidden");
   }
+  await requireOrgFeature(session.user.organizationId, "customerCrm");
   return session;
 }
 

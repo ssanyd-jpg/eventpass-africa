@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   base64MerchantDomain,
   buildChecksum,
+  decryptResponse,
   deriveEncryptionKey,
   derivePrivateKey,
   encryptPayload,
@@ -47,14 +48,23 @@ describe("encryptPayload", () => {
     const payload = { orderid: "ORD123", amount: "1000.00", bankcode: "TIGO" };
     const encdata = encryptPayload(payload, key);
 
-    // encdata = <32 hex chars of IV> + <base64 ciphertext>, per airpay-crypto.ts.
-    const ivHex = encdata.slice(0, 32);
-    const ciphertextB64 = encdata.slice(32);
-    const iv = Buffer.from(ivHex, "hex");
+    // encdata = <16-character IV string> + <base64 ciphertext>, matching
+    // Airpay's reference PHP exactly — the IV is 16 raw characters (not
+    // hex-re-encoded, not base64), only the ciphertext is base64'd.
+    const ivString = encdata.slice(0, 16);
+    const ciphertextB64 = encdata.slice(16);
+    const iv = Buffer.from(ivString, "utf8");
     const decipher = createDecipheriv("aes-256-cbc", key, iv);
     const decrypted = Buffer.concat([decipher.update(Buffer.from(ciphertextB64, "base64")), decipher.final()]);
 
     expect(JSON.parse(decrypted.toString("utf8"))).toEqual(payload);
+  });
+
+  it("encdata's leading 16 characters are the raw IV, not hex-encoded", () => {
+    const encdata = encryptPayload({ orderid: "ORD123" }, key);
+    const ivString = encdata.slice(0, 16);
+    expect(ivString).toHaveLength(16);
+    expect(ivString).toMatch(/^[a-f0-9]{16}$/);
   });
 
   it("uses a fresh random IV each call, so encdata differs even for identical payloads", () => {
@@ -62,6 +72,24 @@ describe("encryptPayload", () => {
     const first = encryptPayload(payload, key);
     const second = encryptPayload(payload, key);
     expect(first).not.toBe(second);
+  });
+});
+
+describe("decryptResponse", () => {
+  const key = deriveEncryptionKey("merchant_user", "s3cret-pass");
+
+  it("round-trips: decrypting what encryptPayload produced recovers the original data", () => {
+    const payload = { data: { access_token: "abc123xyz", expires_in: 3600 } };
+    const encrypted = encryptPayload(payload, key);
+
+    expect(decryptResponse(encrypted, key)).toEqual(payload);
+  });
+
+  it("fails to decrypt (rather than silently returning garbage) under the wrong key", () => {
+    const wrongKey = deriveEncryptionKey("other_user", "s3cret-pass");
+    const encrypted = encryptPayload({ data: { access_token: "abc123xyz" } }, key);
+
+    expect(() => decryptResponse(encrypted, wrongKey)).toThrow();
   });
 });
 

@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
+import { orgHasFeature } from "@/lib/org-features";
 import { formatCents, formatDateTime } from "@/lib/format";
 import { getCustomerDetailData } from "@/lib/analytics-data";
 import { loyaltyTierFromOrdersCount } from "@/lib/loyalty";
@@ -18,12 +19,16 @@ const STATUS_STYLE: Record<string, string> = {
 const TIER_LABEL = { NEW: "New", REPEAT: "Repeat", VIP: "VIP" } as const;
 const TIER_STYLE = { NEW: "", REPEAT: "border-accent/40 bg-accent/10 text-accent-hover", VIP: "border-ok/40 bg-ok/10 text-ok" } as const;
 
-export default async function CustomerDetailPage({ params }: { params: { userId: string } }) {
+export default async function CustomerDetailPage(props: { params: Promise<{ userId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/dashboard/customers/${params.userId}`);
   }
   if (session.user.organizationRole === "GATE_CREW") {
+    redirect("/dashboard");
+  }
+  if (!(await orgHasFeature(session.user.organizationId, "customerCrm"))) {
     redirect("/dashboard");
   }
 

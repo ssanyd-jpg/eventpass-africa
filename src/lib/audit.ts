@@ -38,7 +38,71 @@ export type AuditAction =
   | "TIMING_POINTS_SAVED"
   | "GUN_STARTED"
   | "CONFERENCE_SESSIONS_SAVED"
-  | "WAITLIST_NOTIFIED";
+  | "WAITLIST_NOTIFIED"
+  | "DENSITY_ALERT_RESOLVED"
+  // Session 30
+  | "VOLUNTEER_ADDED"
+  | "VOLUNTEERS_IMPORTED"
+  | "VOLUNTEER_INVITED"
+  | "VOLUNTEER_STATUS_UPDATED"
+  | "VOLUNTEER_CHECKED_IN"
+  // Session 33
+  | "LOYALTY_REWARD_CREATED"
+  | "LOYALTY_REWARD_STATUS_CHANGED"
+  // Session 39
+  | "BRANDING_UPDATED"
+  // Post-event WhatsApp memory recap
+  | "POST_EVENT_MEMORY"
+  // Season ticket / membership management — SEASON_PASS_PURCHASED and
+  // SEASON_PASS_RENEWED get no buildSyncAuditEntry case below: both are
+  // buyer/attendee self-actions (a purchase or a renewal payment), same
+  // documented exclusion this file's own header comment already states for
+  // WITHDRAW_WALLET. SEASON_PASS_RENEWAL_OFFERED is logged only from the
+  // organiser's manual "Send renewal offers now" button — the cron sweep
+  // has no real actorUserId to attribute it to.
+  | "SEASON_PASS_PURCHASED"
+  | "SEASON_PASS_RENEWAL_OFFERED"
+  | "SEASON_PASS_RENEWED"
+  // Chaap Ads marketplace — both are organiser self-actions with a real
+  // actorUserId (an owner/staff member paying from the dashboard), logged
+  // directly from src/app/dashboard/ads/actions.ts, same as
+  // LOYALTY_REWARD_CREATED — not a buildSyncAuditEntry case, since neither
+  // rides the offline sync queue.
+  | "FEATURED_LISTING_PURCHASED"
+  | "AD_BROADCAST_SENT"
+  // PDPA self-service deletion (src/lib/account-deletion.ts) — logged
+  // against the deleting user's own (personal) organization, the only one
+  // every user is guaranteed to have.
+  | "ACCOUNT_DELETED"
+  // Event WhatsApp group (src/lib/whatsapp-group.ts) — logged once per
+  // organiser-triggered batch action ("Send invites now" / "Send archive
+  // message"), not once per individual attendee invite, same
+  // one-entry-per-organiser-action granularity as BROADCAST_SENT.
+  | "WHATSAPP_GROUP_INVITE_SENT"
+  | "WHATSAPP_GROUP_ARCHIVED"
+  // Final waitlist closure notifications (src/lib/waitlist.ts) are sent by
+  // a cron sweep or straight from event cancellation, never from a real
+  // actorUserId — no buildSyncAuditEntry case, same documented exclusion as
+  // SEASON_PASS_PURCHASED/SEASON_PASS_RENEWED above. Listed here only so
+  // the type exists if a future organiser-triggered trigger needs it.
+  | "WAITLIST_CLOSURE"
+  // A ticket type selling out (see handleSellTickets' TICKET_TYPE_SOLD_OUT
+  // WhatsApp) is a side effect of the buyer's own purchase, not an organiser
+  // action — same "self-action, not audited via buildSyncAuditEntry"
+  // exclusion SELL_TICKETS already has (its own doc comment on
+  // payloadSchemas.SELL_TICKETS). Listed here only so the type exists, same
+  // as WAITLIST_CLOSURE above.
+  | "TICKET_TYPE_SOLD_OUT"
+  // Same "no real actorUserId, no buildSyncAuditEntry case" exclusion as
+  // WAITLIST_CLOSURE/TICKET_TYPE_SOLD_OUT above — PAYMENT_DELAYED and
+  // WALLET_TOPUP_REMINDER are cron-sweep/poll side effects (sync-handlers.ts'
+  // handleCheckOrderPaymentStatus and wallet-topup-reminder.ts), and
+  // PAYMENT_REVERSED is triggered by AirPay's own webhook (see
+  // payment-reversal.ts), not by any Chaap user. Listed here only so the
+  // type exists, same as WAITLIST_CLOSURE/TICKET_TYPE_SOLD_OUT.
+  | "PAYMENT_DELAYED"
+  | "PAYMENT_REVERSED"
+  | "WALLET_TOPUP_REMINDER";
 
 interface LogAuditInput {
   organizationId: string;

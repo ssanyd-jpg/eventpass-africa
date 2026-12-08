@@ -24,6 +24,21 @@ export interface LocalTicketType {
   // getCurrentPrice in src/lib/pricing.ts for the resolution rule).
   pricingStrategy: "FIXED" | "TIERED";
   pricingTiers: LocalPricingTier[];
+  // Session 29 — see TicketType.physicalCapacity's schema comment. null =
+  // no crowd-density monitoring for this ticket type.
+  physicalCapacity: number | null;
+  // Session 41 — see TicketType.kind's schema comment. Optional because rows
+  // cached before this field existed don't have it; absent means "GENERAL",
+  // same convention as transferEnabled/rotatingQrEnabled above.
+  kind?: "GENERAL" | "EXHIBITOR_SPACE";
+  exhibitorZone?: string | null;
+  dimensionsLabel?: string | null;
+  staffPassesPerSpace?: number;
+  // Fungible wallet credit bundled into this ticket type — see
+  // TicketType.includedCreditCents's schema comment. Optional because rows
+  // cached before this field existed don't have it; absent means 0 (none),
+  // same convention as staffPassesPerSpace above.
+  includedCreditCents?: number;
 }
 
 export interface LocalEventVendorSummary {
@@ -61,6 +76,10 @@ export interface LocalEvent {
   currency: string;
   // Session 11 — organiser opt-in for wristband balance carry-over.
   carryOverEnabled: boolean;
+  // Session 37 — organiser opt-in for peer-to-peer wallet transfers.
+  // Optional because rows cached before this field existed don't have it;
+  // absent means off.
+  transferEnabled?: boolean;
   // Session 12 — GENERAL | MARATHON | CONFERENCE. MARATHON unlocks the
   // timing scanner, timing dashboard, and public leaderboard. Session 14
   // added FOOTBALL — display-only, no dedicated tooling of its own. Session
@@ -74,8 +93,22 @@ export interface LocalEvent {
   // Session 26 — organiser opt-in for the sold-out waitlist. Drives whether
   // EventDetailClient shows "Join waitlist" instead of "Sold out".
   waitlistEnabled: boolean;
+  // Organiser opt-in — in-app ticket QR shows a rotating freshness proof
+  // when on (see TicketQr.tsx, src/lib/ticket-rotation.ts). Optional
+  // because rows cached before this field existed don't have it; absent
+  // means off, same convention as transferEnabled above.
+  rotatingQrEnabled?: boolean;
+  // Session 41 — see Event.exhibitorBookingEnabled's schema comment.
+  // Optional/absent-means-off, same convention as transferEnabled above.
+  exhibitorBookingEnabled?: boolean;
+  exhibitorBookingCutoffHours?: number;
   organizationId: string;
   organizerName: string;
+  // Session 39 — Case A branding override (see Organization.displayName's
+  // schema comment); a distinct concept from organizerName above. Optional
+  // because rows cached before this field existed don't have it; absent or
+  // null both mean "no branding configured, use Chaap's default."
+  organizationDisplayName?: string | null;
   createdAt: string;
   updatedAt: string;
   ticketTypes: LocalTicketType[];
@@ -94,6 +127,10 @@ export interface LocalOrderItem {
   ticketTypeName: string;
   quantity: number;
   unitPriceCents: number;
+  // Session 41 — see TicketType.kind's schema comment. Optional because
+  // orders cached before this field existed don't have it; absent means
+  // "GENERAL", same convention as other post-hoc-added fields in this file.
+  ticketTypeKind?: "GENERAL" | "EXHIBITOR_SPACE" | "EXHIBITOR_STAFF_PASS";
 }
 
 export interface LocalTicket {
@@ -120,6 +157,12 @@ export interface LocalTicket {
   // offline. Optional only for backward compatibility with any ticket
   // already in a device's local cache from before this field existed.
   isFastTrack?: boolean;
+  // HMAC(TICKET_QR_ROTATION_SECRET, ticket.id) — lets this device compute
+  // (buyer) or verify (gate-scanning device) the rotating QR freshness
+  // proof fully offline, without ever holding the master secret itself.
+  // See src/lib/ticket-rotation.ts. null when rotation isn't configured on
+  // this deployment; optional for cache rows from before this field existed.
+  ticketSecret?: string | null;
 }
 
 export type OrderSyncStatus = "synced" | "pending" | "conflict";
@@ -390,6 +433,8 @@ export interface LocalTimingPoint {
   isStart: boolean;
   isFinish: boolean;
   distanceMeters: number | null;
+  // MOUNTAIN_BIKE-only today — see the TimingPoint schema comment.
+  elevationGainMeters: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -414,6 +459,7 @@ export interface LocalChipTime {
   recordedAt: string;
   gunTimeOffsetSeconds: number | null;
   splitTimeSeconds: number | null;
+  dnfReason: string | null;
   syncStatus: "synced" | "pending";
 }
 
@@ -461,7 +507,7 @@ export interface LocalWalletTransaction {
   id: string;
   clientId?: string | null;
   walletId: string;
-  type: "TOPUP" | "SALE" | "SPONSOR_TAP" | "WITHDRAWAL" | "CARRY_OVER";
+  type: "TOPUP" | "SALE" | "SPONSOR_TAP" | "WITHDRAWAL" | "CARRY_OVER" | "LOYALTY_CREDIT" | "TICKET_CREDIT" | "TRANSFER_OUT" | "TRANSFER_IN";
   status: "PENDING" | "COMPLETED" | "FAILED";
   amountCents: number | null;
   currency: string;
@@ -483,6 +529,9 @@ export interface LocalWalletTransaction {
   // code/QR scan instead of a tap.
   spentByTicketId: string | null;
   spentByMemberName: string | null;
+  // TICKET_CREDIT only — the Order whose purchase bundled this credit, see
+  // WalletTransaction.sourceOrderId in prisma/schema.prisma.
+  sourceOrderId: string | null;
   vendorId: string | null;
   vendorName: string | null;
   sponsorId: string | null;
@@ -499,6 +548,31 @@ export interface LocalWalletTransaction {
   campaignRejectReason?: string | null;
   createdAt: string;
   updatedAt: string;
+  syncStatus: "synced" | "pending" | "conflict";
+  syncError?: string | null;
+}
+
+// Session 28 — vendor terminal Direct Sale: a mobile money charge to a
+// walk-up customer with no wristband. Standalone from LocalWalletTransaction
+// — there's no wallet involved at all. status is "PENDING" | "CONFIRMED" |
+// "FAILED" | "CANCELLED", same plain-string convention as everything else
+// here (see LocalWalletTransaction.status above).
+export interface LocalDirectSaleTransaction {
+  id: string;
+  clientId?: string | null;
+  eventId: string;
+  vendorUserId: string;
+  amountCents: number;
+  currency: string;
+  customerPhone: string;
+  mobileNetwork: string;
+  airpayRef: string | null;
+  providerReference: string | null;
+  providerMessage: string | null;
+  status: "PENDING" | "CONFIRMED" | "FAILED" | "CANCELLED";
+  item: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
   syncStatus: "synced" | "pending" | "conflict";
   syncError?: string | null;
 }
@@ -554,7 +628,12 @@ export type OutboxOpType =
   | "CARRY_OVER_WALLET"
   | "RECORD_CHIP_TIME"
   | "RECORD_SESSION_ATTENDANCE"
-  | "CAPTURE_EXHIBITOR_LEAD";
+  | "CAPTURE_EXHIBITOR_LEAD"
+  | "CHARGE_DIRECT_SALE"
+  | "CHECK_DIRECT_SALE_STATUS"
+  | "CANCEL_DIRECT_SALE"
+  | "INITIATE_WALLET_TRANSFER"
+  | "COMPLETE_WALLET_TRANSFER";
 
 export interface OutboxEntry {
   id?: number;
@@ -564,6 +643,10 @@ export interface OutboxEntry {
   status: "pending" | "syncing" | "failed";
   attempts: number;
   lastError?: string | null;
+  // ISO timestamp of the most recent attempt — drives flushOutbox's
+  // per-entry backoff. Absent on a never-yet-attempted entry (not an
+  // indexed field, so no schema version bump needed to add it).
+  lastAttemptAt?: string | null;
 }
 
 export interface MetaEntry {
@@ -592,6 +675,7 @@ class EventPassAfricaDB extends Dexie {
   chipTimes!: Table<LocalChipTime, string>;
   conferenceSessions!: Table<LocalConferenceSession, string>;
   sessionAttendances!: Table<LocalSessionAttendance, string>;
+  directSaleTransactions!: Table<LocalDirectSaleTransaction, string>;
 
   constructor() {
     super("eventpass-africa");
@@ -982,6 +1066,33 @@ class EventPassAfricaDB extends Dexie {
       chipTimes: "id, clientId, eventId, timingPointId, recordedAt",
       conferenceSessions: "id, clientId, eventId, startsAt",
       sessionAttendances: "id, clientId, eventId, eventSessionId, recordedAt",
+    });
+    // New directSaleTransactions table (see LocalDirectSaleTransaction
+    // above) for Session 28's vendor terminal Direct Sale mode. No
+    // .upgrade() transform, same reasoning as every prior version bump in
+    // this file.
+    this.version(21).stores({
+      events: "id, clientId, slug, organizationId, category, startsAt",
+      orders: "id, clientId, userId, eventId, syncStatus, createdAt",
+      mobileMoneyAccounts: "id, clientId, organizationId",
+      settlements: "id, organizationId, status, createdAt",
+      outbox: "++id, status, type, createdAt",
+      meta: "key",
+      vendors: "id, clientId, eventId, ownerUserId, badgeCode, status, syncStatus",
+      wallets: "id, clientId, eventId, ownerUserId, code, syncStatus",
+      walletTransactions: "id, clientId, walletId, type, status, syncStatus, createdAt",
+      sponsors: "id, clientId, eventId, syncStatus",
+      discountCodes: "id, clientId, eventId, ticketTypeId, code",
+      surveyQuestions: "id, clientId, eventId",
+      pendingSurveys: "eventId",
+      sponsorCampaigns: "id, clientId, sponsorId, code",
+      recommendedEvents: "id",
+      credentials: "id, nfcUid, ticketId, walletId, status",
+      timingPoints: "id, clientId, eventId, sequenceOrder",
+      chipTimes: "id, clientId, eventId, timingPointId, recordedAt",
+      conferenceSessions: "id, clientId, eventId, startsAt",
+      sessionAttendances: "id, clientId, eventId, eventSessionId, recordedAt",
+      directSaleTransactions: "id, clientId, eventId, vendorUserId, status, syncStatus, createdAt",
     });
   }
 }

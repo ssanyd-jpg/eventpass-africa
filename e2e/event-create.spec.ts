@@ -49,7 +49,13 @@ test.describe("event creation", () => {
     createdEventClientId = page.url().split("/dashboard/events/")[1];
     expect(createdEventClientId).toBeTruthy();
 
-    await page.goto("/");
+    // The homepage only shows the signed-in buyer's personalized
+    // recommendations (see HomeBrowse), not a full live catalog — /events is
+    // the actual public, status-filtered marketplace this event publishes
+    // to. Searching by this run's unique title also keeps the assertion
+    // correct regardless of pagination on this suite's shared, never-cleaned
+    // test database (see getPublicEvents's own comment on that).
+    await page.goto(`/events?search=${encodeURIComponent(title)}`);
     await expect(page.getByText(title)).toBeVisible({ timeout: 30000 });
   });
 });

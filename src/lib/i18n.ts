@@ -7,14 +7,21 @@ export type Locale = "en" | "sw";
 export const dictionaries = {
   en: {
     "nav.browse": "Browse",
+    "nav.scan": "Scan",
+    "nav.account": "Account",
+    "nav.more": "More",
     "nav.myTickets": "My Tickets",
     "nav.myVendorApps": "My Vendor Apps",
     "nav.myWallets": "My Wallets",
     "nav.myGroups": "My Groups",
     "nav.sessions": "Sessions",
     "nav.myStatus": "My Status",
+    "nav.myRewards": "My Rewards",
     "nav.support": "Support",
+    "nav.settings": "Settings",
     "nav.dashboard": "Dashboard",
+    "nav.analytics": "Analytics",
+    "nav.settlements": "Settlements",
     "nav.team": "Team",
     "nav.auditLog": "Audit Log",
     "nav.devices": "Devices",
@@ -22,6 +29,8 @@ export const dictionaries = {
     "nav.supportInbox": "Support",
     "nav.withdrawals": "Withdrawals",
     "nav.payments": "Payments",
+    "nav.seasonPasses": "Season passes",
+    "nav.ads": "Ads ↗",
     "nav.admin": "Admin",
     "nav.logIn": "Log in",
     "nav.signUp": "Sign up",
@@ -41,7 +50,22 @@ export const dictionaries = {
     "home.fromPrice": "From",
 
     "login.welcomeBack": "Welcome back",
-    "login.subtitle": "Log in to buy tickets or manage your events.",
+    // Default case — no callbackUrl, or one that isn't recognized below.
+    "login.subtitle": "Welcome back to Chaap",
+    // callbackUrl starts with /events/ — sent here from EventDetailClient's
+    // "log in to pay" step.
+    "login.subtitleTicketPurchase": "Log in to complete your ticket purchase",
+    // callbackUrl starts with /dashboard — every organiser-only page
+    // redirects here the same way when signed out.
+    "login.subtitleOrganiserDashboard": "Log in to your organiser dashboard",
+    // Cosmetic framing only, not a routing decision — the account's own
+    // isAttendeeOrg flag always decides the post-login redirect (see
+    // getPostLoginRedirect in auth-redirect.ts); these two just pick which
+    // subtitle shows when there's no callbackUrl to read instead.
+    "login.tabAttendee": "Attendee login",
+    "login.tabOrganiser": "Organiser login",
+    "login.subtitleAttendee": "Log in to browse events and buy tickets",
+    "login.subtitleOrganiser": "Log in to manage your events",
     "login.email": "Email",
     "login.password": "Password",
     "login.logIn": "Log in",
@@ -52,6 +76,46 @@ export const dictionaries = {
     "login.signUp": "Sign up",
     "login.offlineNotice":
       "You're offline. Logging in for the first time needs a connection — once you've logged in on this device before, you'll stay signed in offline automatically.",
+
+    // Attendee-tab phone-code sign-in — same backend (buyer-otp provider,
+    // /api/phone-otp/send) and copy voice as event.buyerSignup* in
+    // EventDetailClient.tsx, reworded for "log back in" rather than
+    // "sign up to buy". usePasswordInstead/usePhoneInstead toggle between
+    // this and the email+password form below it on the Attendee tab.
+    "login.usePhoneInstead": "Log in with a phone code instead",
+    "login.usePasswordInstead": "Have a password? Log in with email instead",
+    "login.phoneLabel": "Phone number",
+    "login.phonePlaceholder": "e.g. 0712 345 678",
+    "login.sendCode": "Send code",
+    "login.sendingCode": "Sending…",
+    "login.codeSentHint": "We've sent a 6-digit code to {phone}.",
+    "login.codeLabel": "Enter the 6-digit code",
+    "login.verifyAndLogIn": "Verify & log in",
+    "login.verifying": "Verifying…",
+    "login.resendCode": "Resend code",
+    "login.resendCodeCooldown": "Resend in {seconds}s",
+    "login.phoneErrorInvalidCode": "That code is incorrect. Try again.",
+    "login.phoneErrorAlreadyUsed": "That code was already used — you may already be signed in. If not, request a new code.",
+    "login.phoneErrorExpired": "That code has expired. Request a new one.",
+    "login.phoneErrorTooManyAttempts": "Too many incorrect attempts. Request a new code.",
+    "login.phoneErrorRateLimited": "Too many attempts. Try again in a few minutes.",
+    "login.phoneErrorAccountHasPassword": "That number is on an existing account — use email & password instead.",
+    "login.phoneErrorNoAccount": "We couldn't find an account for that number. Buy a ticket to create one, or use email & password instead.",
+
+    // Shared across every password field (login, register, settings,
+    // reset-password, ticket-transfer claim) — the show/hide toggle's
+    // aria-label, not scoped to any one of those pages.
+    "password.show": "Show password",
+    "password.hide": "Hide password",
+
+    "register.choosePathHeading": "I want to…",
+    "register.pathAttendee": "🎟 Buy tickets & attend events",
+    "register.pathOrganiser": "🎪 Organise & manage events",
+    "register.changePath": "Change",
+    "register.organisationNameLabel": "Organisation name",
+    "register.organisationNamePlaceholder": "e.g. Nova Events Co.",
+    "register.welcomeAttendee": "Welcome to Chaap! Browse events and buy tickets.",
+    "register.welcomeOrganiser": "Welcome to Chaap! Start by creating your first event.",
 
     "scan.title": "Gate check-in",
     "scan.offlinePrefix": "Offline — ",
@@ -66,6 +130,7 @@ export const dictionaries = {
     "scan.entryGranted": "Entry granted.",
     "scan.alreadyCheckedIn": "Already checked in.",
     "scan.notFound": "No ticket found with this code on this device.",
+    "scan.staleQr": "This code has expired — ask the attendee to refresh their ticket and scan again.",
     "scan.refunded": "This ticket was refunded — entry denied.",
     "scan.paymentPending": "Payment still pending — entry denied.",
     "scan.paymentFailed": "Payment failed — entry denied.",
@@ -84,6 +149,7 @@ export const dictionaries = {
     "scan.stopNfcScan": "Stop NFC scan",
     "scan.notProvisioned": "Wristband not provisioned — please visit the registration desk.",
     "scan.wristbandReplaced": "This wristband has been replaced — please visit the registration desk.",
+    "scan.seasonPassHolder": "Season pass holder ✅",
     "scan.modeWalletSale": "Vendor sale",
     "scan.modeWalletTap": "Sponsor tap",
     "scan.vipFastTrack": "VIP — FAST TRACK LANE",
@@ -117,6 +183,17 @@ export const dictionaries = {
     "provision.sharedWallet": "Shared wallet",
     "provision.groupProvisioned": "Group provisioned",
     "provision.walletUnknownOffline": "Unknown — will sync",
+    "provision.modeAttendee": "Attendee",
+    "provision.modeVolunteer": "Volunteer",
+    "provision.volunteerPhoneLabel": "Volunteer phone number",
+    "provision.volunteerPhonePlaceholder": "e.g. 0712 345 678",
+    "provision.volunteerCheckIn": "Check in",
+    "provision.volunteerOfflineNote": "Volunteer check-in needs a connection.",
+    "provision.volunteerNotFound": "No volunteer found with that phone number for this event.",
+    "provision.volunteerError": "Couldn't check in this volunteer — try again.",
+    "provision.volunteerCheckedIn": "Volunteer checked in",
+    "provision.volunteerShift": "Shift",
+    "provision.volunteerZoneAccess": "Zone access",
 
     "replace.title": "Replace wristband",
     "replace.scanOldPrompt": "Tap the attendee's current wristband to find them.",
@@ -222,6 +299,26 @@ export const dictionaries = {
     "wallet.pickExhibitorFirst": "Pick which exhibitor this lead is for first.",
     "wallet.leadCaptured": "Lead captured.",
 
+    // Session 28 — vendor terminal Direct Sale (mobile money charge to a
+    // walk-up customer with no wristband).
+    "wallet.modeDirectSale": "Direct Sale",
+    "wallet.directSaleOfflineTitle": "Direct Sale needs a connection",
+    "wallet.directSaleOfflineMessage": "Direct Sale sends a live payment prompt to the customer's phone, so it can't work offline — reconnect to continue.",
+    "wallet.customerPhoneLabel": "Customer's phone",
+    "wallet.enterCustomerPhoneFirst": "Enter the customer's phone number first.",
+    "wallet.directSaleCharge": "Send payment prompt",
+    "wallet.directSaleSending": "Sending…",
+    "wallet.directSalePendingHint": "The customer will get a {network} prompt on their phone — confirming in about {countdown}s",
+    "wallet.directSaleStillConfirming": "Still confirming — this is taking a little longer than usual, hang tight",
+    "wallet.directSaleCheckStatus": "Check payment status",
+    "wallet.directSaleCancelling": "Cancelling…",
+    "wallet.directSaleCancelPayment": "Cancel payment",
+    "wallet.directSaleTimedOutMessage": "Still no confirmation — this is taking longer than usual. Keep waiting, or try again.",
+    "wallet.directSaleFailedMessage": "Payment wasn't confirmed — try again.",
+    "wallet.directSaleCancelledMessage": "Payment cancelled.",
+    "wallet.directSaleTryAgain": "Try again",
+    "wallet.directSaleConfirmedMessage": "Payment confirmed — {amount} via {network}.",
+
     "timing.title": "Timing scanner",
     "timing.gunTimeLabel": "Gun time:",
     "timing.selectPointLabel": "This device is at",
@@ -229,9 +326,16 @@ export const dictionaries = {
     "timing.selectPointFirst": "Select a timing point first.",
     "timing.enterCodeManually": "Enter ticket code manually",
     "timing.record": "Record",
-    "timing.lastRecorded": "Last 10 recorded here",
+    "timing.lastRecorded": "Last 5 recorded here",
     "timing.nothingRecorded": "Nothing recorded yet at this point.",
     "timing.bibLabel": "Bib {bib}",
+    "timing.markAsDnf": "Mark as DNF",
+    "timing.dnfReasonMechanical": "Mechanical",
+    "timing.dnfReasonCrashInjury": "Crash/Injury",
+    "timing.dnfReasonTimeCutoff": "Time cutoff",
+    "timing.dnfReasonWithdrew": "Withdrew",
+    "timing.recordingAsDnf": "Next scan records a DNF: {reason}",
+    "timing.cancelDnf": "Cancel",
 
     "session.title": "Session scanner",
     "session.selectSessionLabel": "This device is scanning for",
@@ -256,9 +360,11 @@ export const dictionaries = {
     "leaderboard.noFinishers": "No finishers yet.",
     "leaderboard.rank": "Rank",
     "leaderboard.athlete": "Athlete",
+    "leaderboard.rider": "Rider",
     "leaderboard.bib": "Bib",
     "leaderboard.gunTime": "Gun time",
     "leaderboard.pace": "Pace",
+    "leaderboard.speed": "Speed",
 
     "event.cancelledPill": "Cancelled",
     "event.organizedBy": "Organized by {name}",
@@ -292,12 +398,35 @@ export const dictionaries = {
     "event.mobileNetworkLabel": "Mobile money network",
     "event.phoneLabel": "Phone number",
     "event.phonePlaceholder": "e.g. 0712345678",
-    "event.onlinePaymentHint": "You'll get a mobile money prompt on your phone to confirm this payment. Your tickets are held until it's confirmed.",
+    "event.onlinePaymentHint": "You will receive an M-Pesa prompt on your phone within 30 seconds. Enter your PIN to confirm — your tickets are held until payment is confirmed.",
     "event.offlinePaymentHint": "Purchases complete instantly, even offline, and sync automatically when connected — the organizer will reconcile payment with you directly.",
+    "event.freeTicketHint": "This ticket is free — no payment needed. Confirm below to get it instantly.",
     "event.loginRequiredHint": "You'll need to log in to complete this purchase.",
     "event.placing": "Placing…",
     "event.payAmount": "Pay {amount}",
+    "event.getFreeTicket": "Get free ticket",
     "event.loginToPay": "Log in to pay",
+    "event.buyerSignupHeading": "Verify your phone to complete this purchase",
+    "event.buyerSignupNameLabel": "Full name",
+    "event.buyerSignupEmailLabel": "Email",
+    "event.buyerSignupPhoneLabel": "Phone number",
+    "event.buyerSignupPhonePlaceholder": "e.g. 0712 345 678",
+    "event.buyerSignupSendCode": "Send code",
+    "event.buyerSignupSendingCode": "Sending…",
+    "event.buyerSignupCodeSentHint": "We've sent a 6-digit code to {phone}.",
+    "event.buyerSignupCodeLabel": "Enter the 6-digit code",
+    "event.buyerSignupVerifyAndPay": "Verify & continue",
+    "event.buyerSignupVerifying": "Verifying…",
+    "event.buyerSignupResend": "Resend code",
+    "event.buyerSignupResendCooldown": "Resend in {seconds}s",
+    "event.buyerSignupErrorInvalidCode": "That code is incorrect. Try again.",
+    "event.buyerSignupErrorAlreadyUsed": "That code was already used — you may already be signed in. If not, request a new code.",
+    "event.buyerSignupErrorExpired": "That code has expired. Request a new one.",
+    "event.buyerSignupErrorTooManyAttempts": "Too many incorrect attempts. Request a new code.",
+    "event.buyerSignupErrorRateLimited": "Too many attempts. Try again in a few minutes.",
+    "event.buyerSignupErrorEmailTaken": "An account with that email already exists.",
+    "event.buyerSignupErrorAccountHasPassword": "That number is on an existing account — log in with your password instead.",
+    "event.buyerSignupLoginInstead": "Already have an account? Log in instead.",
     "event.notFoundHint": "It may not have synced here yet. Connect once and try again.",
 
     // Session 20 — dictionary coverage for Sessions 1-19 surfaces not yet
@@ -374,17 +503,105 @@ export const dictionaries = {
     "eventType.football": "Football Match",
     "eventType.concert": "Concert",
     "eventType.festival": "Festival",
+    "eventType.mountain_bike": "Mountain Bike Race",
+
+    // Post-event WhatsApp memory message (see src/lib/post-event-memory.ts) —
+    // built line-by-line, not as one block, so individual lines can be
+    // omitted when the attendee has no data for them.
+    "memory.greeting": "Hi {name}! 🎉",
+    "memory.recapIntro": "Here's your {event} recap:",
+    "memory.checkedInAt": "✅ You checked in at {time}",
+    "memory.finishedIn": "🏃 You finished in {finishTime}",
+    "memory.spentAtVendor": "💳 You spent {amount} at {vendorCount} vendor",
+    "memory.spentAtVendors": "💳 You spent {amount} at {vendorCount} vendors",
+    "memory.website": "🌍 chaap.africa",
+    "memory.thankYou": "Thank you for being part of {event}.",
+    "memory.seeYouNextTime": "See you next time! — The Chaap team",
+
+    // Waitlist closure WhatsApp (src/lib/waitlist.ts, sendWaitlistClosureNotifications)
+    // — built line-by-line via the same server-side translate() pattern as
+    // memory.* above, not useTranslation (this runs in a cron sweep /
+    // cancellation flow, never a component).
+    "waitlistClosure.greeting": "Hi {name} 👋",
+    "waitlistClosure.eventEnded":
+      "{event} has now taken place. Unfortunately we were unable to offer you a place this time.",
+    "waitlistClosure.browsePrompt": "We hope to see you at a future event — browse what's coming up:",
+    "waitlistClosure.website": "🌍 chaap.africa/events",
+    "waitlistClosure.thankYou": "Thank you for your interest — The Chaap team",
+
+    // Organiser waitlist dashboard — cutoff setting and banner (dictionary
+    // coverage only, same "not yet wired to useTranslation()" precedent as
+    // monitoring.*/vendorPortal.* above; the page itself still renders
+    // English directly today).
+    "waitlist.cutoffLabel": "Stop notifying waitlisted attendees X hours before the event",
+    "waitlist.cutoffHelp":
+      "After this point, waitlisted attendees will receive a closure message when the event ends instead of being offered a place.",
+    "waitlist.cutoffBanner":
+      "⏰ Waitlist notifications have stopped — the event starts in less than {hours} hours. Remaining waitlisted attendees will be notified when the event ends.",
+    "waitlist.analytics.totalJoined": "Total joined",
+    "waitlist.analytics.currentlyWaiting": "Currently waiting",
+    "waitlist.analytics.offersSent": "Offers sent",
+    "waitlist.analytics.conversionRate": "Conversion rate",
+    "waitlist.analytics.accepted": "Accepted",
+    "waitlist.analytics.expired": "Expired",
+    "waitlist.analytics.demandByTicketType": "Demand by ticket type",
+    "waitlist.analytics.avgResponseTime": "Attendees claimed their spot in an average of {minutes} minutes",
+
+    // Sold-out ticket type callout on the organiser's event dashboard (see
+    // ManageEventPage) and its WhatsApp counterpart in handleSellTickets.
+    "dashboard.soldOutCallout":
+      "🎟 {ticketTypeName} tickets are sold out. Increase the quantity or add a new ticket type to keep selling.",
+    "dashboard.editTicketsLink": "Edit tickets →",
+
+    // Shown on /events after middleware bounces an attendee-flagged account
+    // away from /dashboard/* or /scan/* (see resolveAttendeeRedirect in
+    // attendee-access.ts) — read from the ?notice=organiser-only query param
+    // by OrganiserAreaNotice.tsx.
+    "events.organiserAreaNotice": "This area is for event organisers. Browse events instead.",
+
+    // Payment delayed/reversed/wallet-reminder WhatsApp and USSD-triggered
+    // SMS — same server-side translate() pattern as waitlistClosure.*/
+    // memory.* above (see sync-handlers.ts, payment-reversal.ts,
+    // wallet-topup-reminder.ts, ussd.ts). No per-user locale exists today,
+    // so every call site defaults to "en", same as those.
+    "paymentDelayed.message":
+      "⏳ Your Chaap payment is being processed. Please wait and do NOT pay again — you will receive confirmation shortly. chaap.africa",
+    "paymentReversal.attendeeMessage":
+      "⚠️ Your payment for {event} was reversed by your mobile money provider. Your ticket has been suspended. Please contact the event organiser or try paying again at chaap.africa",
+    "paymentReversal.organiserMessage":
+      "⚠️ Payment reversal: Order {orderId} for {attendeeName} has been reversed by the payment provider. Ticket suspended — attendee may need to repay.",
+    "walletTopupReminder.message":
+      "👋 {event} is tomorrow! Top up your Chaap wallet now to skip queues at the vendors. Visit: {link} — it takes 30 seconds with M-Pesa.",
+    "ussd.balanceConfirmation": "Chaap: Your wallet balance is {balance}. Dial {shortcode} anytime to check. chaap.africa",
+    "ussd.topupConfirmation": "Chaap: Your top-up of {amount} is being processed. You will receive confirmation when complete. chaap.africa",
+
+    "chat.bubbleLabel": "Chat with Chaap",
+    "chat.heading": "Chaap help",
+    "chat.placeholder": "Ask a question…",
+    "chat.send": "Send",
+    "chat.thinking": "Thinking…",
+    "chat.errorGeneric": "Something went wrong — please try again.",
+    "chat.errorRateLimited": "You're sending messages too fast. Please wait a moment and try again.",
+    "chat.contactSupport": "Contact support",
+    "chat.contactSupportSignedIn": "For anything about your own order or ticket, use",
   },
   sw: {
     "nav.browse": "Vinjari",
+    "nav.scan": "Changanua",
+    "nav.account": "Akaunti",
+    "nav.more": "Zaidi",
     "nav.myTickets": "Tiketi Zangu",
     "nav.myVendorApps": "Maombi Yangu ya Wachuuzi",
     "nav.myWallets": "Pochi Zangu",
     "nav.myGroups": "Vikundi Vyangu",
     "nav.sessions": "Vipindi",
     "nav.myStatus": "Hadhi Yangu",
+    "nav.myRewards": "Zawadi Zangu",
     "nav.support": "Msaada",
+    "nav.settings": "Mipangilio",
     "nav.dashboard": "Dashibodi",
+    "nav.analytics": "Uchambuzi",
+    "nav.settlements": "Malipo ya Mauzo",
     "nav.team": "Timu",
     "nav.auditLog": "Kumbukumbu za Ukaguzi",
     "nav.devices": "Vifaa",
@@ -392,6 +609,8 @@ export const dictionaries = {
     "nav.supportInbox": "Msaada",
     "nav.withdrawals": "Kutoa Fedha",
     "nav.payments": "Malipo",
+    "nav.seasonPasses": "Vipasi vya Msimu",
+    "nav.ads": "Matangazo ↗",
     "nav.admin": "Msimamizi",
     "nav.logIn": "Ingia",
     "nav.signUp": "Jisajili",
@@ -411,7 +630,13 @@ export const dictionaries = {
     "home.fromPrice": "Kuanzia",
 
     "login.welcomeBack": "Karibu tena",
-    "login.subtitle": "Ingia ili kununua tiketi au kusimamia matukio yako.",
+    "login.subtitle": "Karibu tena Chaap",
+    "login.subtitleTicketPurchase": "Ingia ili kukamilisha ununuzi wa tiketi yako",
+    "login.subtitleOrganiserDashboard": "Ingia kwenye dashibodi yako ya mratibu",
+    "login.tabAttendee": "Ingia kama mhudhuriaji",
+    "login.tabOrganiser": "Ingia kama mratibu",
+    "login.subtitleAttendee": "Ingia ili kuvinjari matukio na kununua tiketi",
+    "login.subtitleOrganiser": "Ingia ili kusimamia matukio yako",
     "login.email": "Barua pepe",
     "login.password": "Nenosiri",
     "login.logIn": "Ingia",
@@ -422,6 +647,38 @@ export const dictionaries = {
     "login.signUp": "Jisajili",
     "login.offlineNotice":
       "Huna mtandao. Kuingia kwa mara ya kwanza kunahitaji mtandao — ukishaingia kwenye kifaa hiki mara moja, utabaki umeingia hata bila mtandao.",
+
+    "login.usePhoneInstead": "Ingia kwa msimbo wa simu badala yake",
+    "login.usePasswordInstead": "Una nenosiri? Ingia kwa barua pepe badala yake",
+    "login.phoneLabel": "Namba ya simu",
+    "login.phonePlaceholder": "mfano 0712 345 678",
+    "login.sendCode": "Tuma msimbo",
+    "login.sendingCode": "Inatuma…",
+    "login.codeSentHint": "Tumetuma msimbo wa tarakimu 6 kwa {phone}.",
+    "login.codeLabel": "Weka msimbo wa tarakimu 6",
+    "login.verifyAndLogIn": "Thibitisha & ingia",
+    "login.verifying": "Inathibitisha…",
+    "login.resendCode": "Tuma tena msimbo",
+    "login.resendCodeCooldown": "Tuma tena baada ya sekunde {seconds}",
+    "login.phoneErrorInvalidCode": "Msimbo huo si sahihi. Jaribu tena.",
+    "login.phoneErrorAlreadyUsed": "Msimbo huo tayari umetumika — huenda tayari umeshaingia. Kama la, omba msimbo mpya.",
+    "login.phoneErrorExpired": "Muda wa msimbo huo umeisha. Omba msimbo mpya.",
+    "login.phoneErrorTooManyAttempts": "Majaribio mengi yasiyo sahihi. Omba msimbo mpya.",
+    "login.phoneErrorRateLimited": "Majaribio mengi. Jaribu tena baada ya dakika chache.",
+    "login.phoneErrorAccountHasPassword": "Namba hiyo ipo kwenye akaunti iliyopo — tumia barua pepe na nenosiri badala yake.",
+    "login.phoneErrorNoAccount": "Hatukupata akaunti ya namba hiyo. Nunua tiketi ili kuunda moja, au tumia barua pepe na nenosiri badala yake.",
+
+    "password.show": "Onyesha nenosiri",
+    "password.hide": "Ficha nenosiri",
+
+    "register.choosePathHeading": "Nataka…",
+    "register.pathAttendee": "🎟 Kununua tiketi na kuhudhuria matukio",
+    "register.pathOrganiser": "🎪 Kuratibu na kusimamia matukio",
+    "register.changePath": "Badilisha",
+    "register.organisationNameLabel": "Jina la shirika",
+    "register.organisationNamePlaceholder": "mfano Nova Events Co.",
+    "register.welcomeAttendee": "Karibu Chaap! Vinjari matukio na ununue tiketi.",
+    "register.welcomeOrganiser": "Karibu Chaap! Anza kwa kuunda tukio lako la kwanza.",
 
     "scan.title": "Uthibitisho wa Mlangoni",
     "scan.offlinePrefix": "Hakuna mtandao — ",
@@ -436,6 +693,7 @@ export const dictionaries = {
     "scan.entryGranted": "Ruhusa ya kuingia imetolewa.",
     "scan.alreadyCheckedIn": "Tayari amethibitishwa.",
     "scan.notFound": "Hakuna tiketi yenye msimbo huu kwenye kifaa hiki.",
+    "scan.staleQr": "Msimbo huu umeisha muda — mwambie mhudhuriaji aonyeshe upya tiketi yake kisha achanganue tena.",
     "scan.refunded": "Tiketi hii ilirejeshewa fedha — kuingia kumekataliwa.",
     "scan.paymentPending": "Malipo bado hayajathibitishwa — kuingia kumekataliwa.",
     "scan.paymentFailed": "Malipo hayakufanikiwa — kuingia kumekataliwa.",
@@ -454,6 +712,7 @@ export const dictionaries = {
     "scan.stopNfcScan": "Simamisha NFC",
     "scan.notProvisioned": "Kikuku hakijasajiliwa — tafadhali nenda dawati la usajili.",
     "scan.wristbandReplaced": "Kikuku hiki kimebadilishwa — tafadhali nenda dawati la usajili.",
+    "scan.seasonPassHolder": "Mwenye kipasi cha msimu ✅",
     "scan.modeWalletSale": "Mauzo ya muuzaji",
     "scan.modeWalletTap": "Mgusano wa mfadhili",
     "scan.vipFastTrack": "VIP — NJIA YA HARAKA",
@@ -487,6 +746,17 @@ export const dictionaries = {
     "provision.sharedWallet": "Pochi ya pamoja",
     "provision.groupProvisioned": "Waliosajiliwa kikundi",
     "provision.walletUnknownOffline": "Haijulikani — itasawazishwa",
+    "provision.modeAttendee": "Mgeni",
+    "provision.modeVolunteer": "Kujitolea",
+    "provision.volunteerPhoneLabel": "Nambari ya simu ya mtu wa kujitolea",
+    "provision.volunteerPhonePlaceholder": "mfano 0712 345 678",
+    "provision.volunteerCheckIn": "Sajili kuwasili",
+    "provision.volunteerOfflineNote": "Usajili wa watu wa kujitolea unahitaji mtandao.",
+    "provision.volunteerNotFound": "Hakuna mtu wa kujitolea aliyepatikana kwa nambari hiyo ya simu kwa tukio hili.",
+    "provision.volunteerError": "Imeshindikana kumsajili mtu huyu wa kujitolea — jaribu tena.",
+    "provision.volunteerCheckedIn": "Mtu wa kujitolea amesajiliwa kuwasili",
+    "provision.volunteerShift": "Zamu",
+    "provision.volunteerZoneAccess": "Ufikiaji wa maeneo",
 
     "replace.title": "Badilisha Kikuku",
     "replace.scanOldPrompt": "Gusa kikuku cha sasa cha mgeni ili kumpata.",
@@ -593,6 +863,26 @@ export const dictionaries = {
     "wallet.pickExhibitorFirst": "Chagua mchuuzi wa maonyesho wa anwani hii kwanza.",
     "wallet.leadCaptured": "Mawasiliano yamenaswa.",
 
+    // Session 28 — vendor terminal Direct Sale. TODO: native speaker
+    // review — literal renderings, same caveat as wallet.modeLead above.
+    "wallet.modeDirectSale": "Mauzo ya Moja kwa Moja",
+    "wallet.directSaleOfflineTitle": "Mauzo ya Moja kwa Moja yanahitaji mtandao",
+    "wallet.directSaleOfflineMessage": "Mauzo ya Moja kwa Moja hutuma ombi la malipo moja kwa moja kwa simu ya mteja, kwa hiyo haiwezi kufanya kazi bila mtandao — unganisha tena ili kuendelea.",
+    "wallet.customerPhoneLabel": "Simu ya mteja",
+    "wallet.enterCustomerPhoneFirst": "Weka namba ya simu ya mteja kwanza.",
+    "wallet.directSaleCharge": "Tuma ombi la malipo",
+    "wallet.directSaleSending": "Inatuma…",
+    "wallet.directSalePendingHint": "Mteja atapata ombi la {network} kwenye simu yake — inathibitishwa baada ya sekunde {countdown}",
+    "wallet.directSaleStillConfirming": "Bado inathibitishwa — inachukua muda kidogo zaidi ya kawaida, subiri",
+    "wallet.directSaleCheckStatus": "Kagua hali ya malipo",
+    "wallet.directSaleCancelling": "Inaghairi…",
+    "wallet.directSaleCancelPayment": "Ghairi malipo",
+    "wallet.directSaleTimedOutMessage": "Bado hakuna uthibitisho — inachukua muda mrefu zaidi ya kawaida. Endelea kusubiri, au jaribu tena.",
+    "wallet.directSaleFailedMessage": "Malipo hayakuthibitishwa — jaribu tena.",
+    "wallet.directSaleCancelledMessage": "Malipo yameghairiwa.",
+    "wallet.directSaleTryAgain": "Jaribu tena",
+    "wallet.directSaleConfirmedMessage": "Malipo yamethibitishwa — {amount} kupitia {network}.",
+
     "timing.title": "Kichunguzi cha muda",
     "timing.gunTimeLabel": "Muda tangu kuanza:",
     "timing.selectPointLabel": "Kifaa hiki kiko",
@@ -600,12 +890,19 @@ export const dictionaries = {
     "timing.selectPointFirst": "Chagua kituo cha muda kwanza.",
     "timing.enterCodeManually": "Weka msimbo wa tiketi mwenyewe",
     "timing.record": "Rekodi",
-    "timing.lastRecorded": "Zilizorekodiwa hapa mara 10 za mwisho",
+    "timing.lastRecorded": "Zilizorekodiwa hapa mara 5 za mwisho",
     "timing.nothingRecorded": "Hakuna kilichorekodiwa bado kwenye kituo hiki.",
     // TODO: native speaker review — "bib" (a runner's race number, worn on
     // the chest) doesn't have a fixed Swahili loanword in this codebase yet;
     // using the generic "Nambari" (number) rather than guessing one.
     "timing.bibLabel": "Nambari {bib}",
+    "timing.markAsDnf": "Weka kama hajamaliza (DNF)",
+    "timing.dnfReasonMechanical": "Hitilafu ya mitambo",
+    "timing.dnfReasonCrashInjury": "Ajali/Jeraha",
+    "timing.dnfReasonTimeCutoff": "Muda umekwisha",
+    "timing.dnfReasonWithdrew": "Alijitoa",
+    "timing.recordingAsDnf": "Skani inayofuata itarekodi DNF: {reason}",
+    "timing.cancelDnf": "Ghairi",
 
     "session.title": "Kichunguzi cha kipindi",
     "session.selectSessionLabel": "Kifaa hiki kinachunguza kwa ajili ya",
@@ -630,9 +927,11 @@ export const dictionaries = {
     "leaderboard.noFinishers": "Hakuna aliyemaliza bado.",
     "leaderboard.rank": "Nafasi",
     "leaderboard.athlete": "Mwanariadha",
+    "leaderboard.rider": "Mpanda baiskeli",
     "leaderboard.bib": "Nambari",
     "leaderboard.gunTime": "Muda wa mbio",
     "leaderboard.pace": "Kasi",
+    "leaderboard.speed": "Mwendo (km/h)",
 
     "event.cancelledPill": "Imeghairiwa",
     "event.organizedBy": "Mratibu ni {name}",
@@ -670,12 +969,35 @@ export const dictionaries = {
     "event.mobileNetworkLabel": "Mtandao wa pesa za simu",
     "event.phoneLabel": "Namba ya simu",
     "event.phonePlaceholder": "mfano 0712345678",
-    "event.onlinePaymentHint": "Utapokea ujumbe wa pesa za simu kwenye simu yako kuthibitisha malipo haya. Tiketi zako zitahifadhiwa mpaka yathibitishwe.",
+    "event.onlinePaymentHint": "Utapokea ujumbe wa M-Pesa kwenye simu yako ndani ya sekunde 30. Weka PIN yako kuthibitisha — tiketi zako zitahifadhiwa mpaka malipo yathibitishwe.",
     "event.offlinePaymentHint": "Ununuzi unakamilika papo hapo, hata bila mtandao, na unasawazishwa kiotomatiki mtandao unaporudi — mratibu atawasiliana nawe moja kwa moja kuhusu malipo.",
+    "event.freeTicketHint": "Tiketi hii ni bure — hauhitaji kulipa. Thibitisha hapa chini ili uipate papo hapo.",
     "event.loginRequiredHint": "Utahitaji kuingia ili kukamilisha ununuzi huu.",
     "event.placing": "Inaweka oda…",
     "event.payAmount": "Lipa {amount}",
+    "event.getFreeTicket": "Pata tiketi bure",
     "event.loginToPay": "Ingia ili kulipa",
+    "event.buyerSignupHeading": "Thibitisha namba yako ya simu ili kukamilisha ununuzi huu",
+    "event.buyerSignupNameLabel": "Jina kamili",
+    "event.buyerSignupEmailLabel": "Barua pepe",
+    "event.buyerSignupPhoneLabel": "Namba ya simu",
+    "event.buyerSignupPhonePlaceholder": "mfano 0712 345 678",
+    "event.buyerSignupSendCode": "Tuma msimbo",
+    "event.buyerSignupSendingCode": "Inatuma…",
+    "event.buyerSignupCodeSentHint": "Tumetuma msimbo wa tarakimu 6 kwa {phone}.",
+    "event.buyerSignupCodeLabel": "Weka msimbo wa tarakimu 6",
+    "event.buyerSignupVerifyAndPay": "Thibitisha & endelea",
+    "event.buyerSignupVerifying": "Inathibitisha…",
+    "event.buyerSignupResend": "Tuma tena msimbo",
+    "event.buyerSignupResendCooldown": "Tuma tena baada ya sekunde {seconds}",
+    "event.buyerSignupErrorInvalidCode": "Msimbo huo si sahihi. Jaribu tena.",
+    "event.buyerSignupErrorAlreadyUsed": "Msimbo huo tayari umetumika — huenda tayari umeshaingia. Kama la, omba msimbo mpya.",
+    "event.buyerSignupErrorExpired": "Muda wa msimbo huo umeisha. Omba msimbo mpya.",
+    "event.buyerSignupErrorTooManyAttempts": "Majaribio mengi yasiyo sahihi. Omba msimbo mpya.",
+    "event.buyerSignupErrorRateLimited": "Majaribio mengi. Jaribu tena baada ya dakika chache.",
+    "event.buyerSignupErrorEmailTaken": "Akaunti yenye barua pepe hiyo tayari ipo.",
+    "event.buyerSignupErrorAccountHasPassword": "Namba hiyo ipo kwenye akaunti iliyopo — ingia kwa nywila yako badala yake.",
+    "event.buyerSignupLoginInstead": "Una akaunti tayari? Ingia badala yake.",
     "event.notFoundHint": "Huenda halijasawazishwa hapa bado. Unganisha mtandao na ujaribu tena.",
 
     "monitoring.checkedIn": "Waliothibitishwa",
@@ -750,6 +1072,67 @@ export const dictionaries = {
     "eventType.football": "Mechi ya Mpira wa Miguu",
     "eventType.concert": "Tamasha la Muziki",
     "eventType.festival": "Sherehe",
+    "eventType.mountain_bike": "Mbio za Baiskeli Milimani",
+
+    "memory.greeting": "Habari {name}! 🎉",
+    "memory.recapIntro": "Huu ni muhtasari wako wa {event}:",
+    "memory.checkedInAt": "✅ Uliingia saa {time}",
+    "memory.finishedIn": "🏃 Ulimaliza kwa {finishTime}",
+    "memory.spentAtVendor": "💳 Ulitumia {amount} kwa muuzaji {vendorCount}",
+    "memory.spentAtVendors": "💳 Ulitumia {amount} kwa wauzaji {vendorCount}",
+    "memory.website": "🌍 Tembelea chaap.africa",
+    "memory.thankYou": "Asante kwa kuwa sehemu ya {event}.",
+    "memory.seeYouNextTime": "Tuonane tena! — Timu ya Chaap",
+
+    "waitlistClosure.greeting": "Habari {name} 👋",
+    "waitlistClosure.eventEnded":
+      "{event} limefanyika sasa. Kwa bahati mbaya hatukuweza kukupatia nafasi wakati huu.",
+    "waitlistClosure.browsePrompt": "Tunatarajia kukuona kwenye tukio lingine — vinjari yanayokuja:",
+    "waitlistClosure.website": "🌍 Tembelea chaap.africa/events",
+    "waitlistClosure.thankYou": "Asante kwa kupendezwa — Timu ya Chaap",
+
+    // TODO: native speaker review — "X" left untranslated as a literal
+    // placeholder word, same awkwardness as the English source string.
+    "waitlist.cutoffLabel": "Sitisha kujulisha walio kwenye orodha ya kusubiri X masaa kabla ya tukio",
+    "waitlist.cutoffHelp":
+      "Baada ya kikomo hiki, walio kwenye orodha ya kusubiri watapokea ujumbe wa kufungwa tukio litakapofika mwisho badala ya kutolewa nafasi.",
+    "waitlist.cutoffBanner":
+      "⏰ Arifa za orodha ya kusubiri zimesitishwa — tukio linaanza chini ya saa {hours}. Waliobaki kwenye orodha ya kusubiri watajulishwa tukio litakapofika mwisho.",
+    "waitlist.analytics.totalJoined": "Jumla waliojiunga",
+    "waitlist.analytics.currentlyWaiting": "Wanaosubiri sasa",
+    "waitlist.analytics.offersSent": "Nafasi zilizotolewa",
+    "waitlist.analytics.conversionRate": "Kiwango cha ubadilishaji",
+    "waitlist.analytics.accepted": "Walikubali",
+    "waitlist.analytics.expired": "Ziliisha muda",
+    "waitlist.analytics.demandByTicketType": "Mahitaji kwa aina ya tiketi",
+    "waitlist.analytics.avgResponseTime": "Wageni walidai nafasi yao kwa wastani wa dakika {minutes}",
+
+    "dashboard.soldOutCallout":
+      "🎟 Tiketi za {ticketTypeName} zimeuzwa zote. Ongeza idadi au weka aina mpya ya tiketi ili kuendelea kuuza.",
+    "dashboard.editTicketsLink": "Hariri tiketi →",
+
+    "events.organiserAreaNotice": "Eneo hili ni kwa ajili ya waratibu wa matukio. Vinjari matukio badala yake.",
+
+    "paymentDelayed.message":
+      "⏳ Malipo yako ya Chaap yanashughulikiwa. Tafadhali subiri na USILIPE tena — utapokea uthibitisho hivi karibuni. chaap.africa",
+    "paymentReversal.attendeeMessage":
+      "⚠️ Malipo yako kwa {event} yamerudishwa na mtoa huduma wako wa pesa za simu. Tiketi yako imesimamishwa. Tafadhali wasiliana na mratibu wa tukio au ulipe tena kwenye chaap.africa",
+    "paymentReversal.organiserMessage":
+      "⚠️ Malipo yamerudishwa: Oda {orderId} ya {attendeeName} imerudishwa na mtoa huduma wa malipo. Tiketi imesimamishwa — mhudhuriaji anaweza kuhitaji kulipa tena.",
+    "walletTopupReminder.message":
+      "👋 {event} ni kesho! Jaza pochi yako ya Chaap sasa ili kuepuka foleni kwenye wachuuzi. Tembelea: {link} — inachukua sekunde 30 na M-Pesa.",
+    "ussd.balanceConfirmation": "Chaap: Salio lako la pochi ni {balance}. Piga {shortcode} wakati wowote kuangalia. chaap.africa",
+    "ussd.topupConfirmation": "Chaap: Kuongeza pesa kwako kwa {amount} kunashughulikiwa. Utapokea uthibitisho baada ya kukamilika. chaap.africa",
+
+    "chat.bubbleLabel": "Ongea na Chaap",
+    "chat.heading": "Msaada wa Chaap",
+    "chat.placeholder": "Uliza swali…",
+    "chat.send": "Tuma",
+    "chat.thinking": "Inafikiri…",
+    "chat.errorGeneric": "Hitilafu imetokea — tafadhali jaribu tena.",
+    "chat.errorRateLimited": "Unatuma ujumbe kwa kasi sana. Tafadhali subiri kidogo na ujaribu tena.",
+    "chat.contactSupport": "Wasiliana na msaada",
+    "chat.contactSupportSignedIn": "Kwa lolote kuhusu oda au tiketi yako, tumia",
   },
 } as const;
 

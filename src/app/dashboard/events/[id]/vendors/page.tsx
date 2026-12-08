@@ -11,6 +11,7 @@ import { generateTicketCode, formatCents } from "@/lib/format";
 import { replaceVendorBadgeCode, sendVendorPortalLink, markVendorSettlementProcessing, markVendorSettlementProcessed } from "./actions";
 import { detectVendorAnomalies } from "@/lib/anomaly";
 import { scoreVendorRisk, type RiskBand } from "@/lib/risk";
+import { SkeletonPage } from "@/components/Skeleton";
 
 // Deterministic, not Claude-backed — see anomaly.ts/risk.ts. Same
 // LOW-renders-nothing convention as the order risk badge.
@@ -64,6 +65,26 @@ export default function ManageVendorsPage() {
   // header comments on why event-scoped-only would miss cross-event abuse).
   const allOrgVendors = useLiveQuery(() => db.vendors.toArray(), [], []);
 
+  // Session 41 — self-service exhibitor space bookings (see
+  // TicketType.kind's schema comment), read-only here: a wholly separate
+  // flow from the approval-gated Vendor application sections below, and
+  // this component never writes to either an Order or a booking's
+  // TicketType. Sourced from db.orders, already synced locally for every
+  // order on an event this organizer runs (see myOrders in
+  // src/app/api/sync/pull/route.ts) — no new endpoint needed.
+  const exhibitorBookings = useLiveQuery(async () => {
+    if (!event) return [];
+    const orders = await db.orders.where("eventId").equals(event.id).toArray();
+    return orders
+      .filter((o) => o.items.some((i) => i.ticketTypeKind === "EXHIBITOR_SPACE") && o.status !== "PAYMENT_FAILED" && o.status !== "CANCELLED")
+      .map((o) => ({
+        order: o,
+        spaces: o.items.filter((i) => i.ticketTypeKind === "EXHIBITOR_SPACE"),
+        staffPassCount: o.items.filter((i) => i.ticketTypeKind === "EXHIBITOR_STAFF_PASS").reduce((sum, i) => sum + i.quantity, 0),
+      }))
+      .sort((a, b) => (a.order.createdAt < b.order.createdAt ? 1 : -1));
+  }, [event?.id]);
+
   const [busyId, setBusyId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
   const [addName, setAddName] = useState("");
@@ -74,7 +95,7 @@ export default function ManageVendorsPage() {
   if (user?.organizationRole === "GATE_CREW") return null;
 
   if (event === undefined) {
-    return <div className="mx-auto max-w-3xl px-4 py-16 text-center text-muted">Loading…</div>;
+    return <SkeletonPage maxWidth="max-w-3xl" />;
   }
 
   if (!event) {
@@ -303,6 +324,35 @@ export default function ManageVendorsPage() {
             {adding ? "Adding…" : "Add & approve"}
           </button>
         </form>
+      )}
+
+      {exhibitorBookings !== undefined && exhibitorBookings.length > 0 && (
+        <>
+          <h2 className="mb-1 mt-8 font-semibold">Exhibitor space bookings ({exhibitorBookings.length})</h2>
+          <p className="mb-3 text-xs text-muted">
+            Self-service, paid bookings — a separate flow from the applications below. Nothing here needs approval.
+          </p>
+          <div className="space-y-2">
+            {exhibitorBookings.map(({ order, spaces, staffPassCount }) => (
+              <Link
+                key={order.id}
+                href={`/dashboard/customers/${order.userId}`}
+                className="card flex items-center justify-between gap-3 p-3 hover:border-accent"
+              >
+                <div>
+                  <p className="text-sm font-medium">
+                    {spaces.map((s) => `${s.quantity}× ${s.ticketTypeName}`).join(", ")}
+                  </p>
+                  <p className="text-xs text-muted">
+                    {new Date(order.createdAt).toLocaleDateString()}
+                    {staffPassCount > 0 && ` · ${staffPassCount} staff pass${staffPassCount === 1 ? "" : "es"} issued`}
+                  </p>
+                </div>
+                <p className="shrink-0 text-sm font-semibold">{formatCents(order.totalCents, order.currency)}</p>
+              </Link>
+            ))}
+          </div>
+        </>
       )}
 
       <h2 className="mb-3 mt-8 font-semibold">Pending ({pending.length})</h2>

@@ -5,7 +5,8 @@ import { formatDateTime } from "@/lib/format";
 import { getSupportTicketDetailForBuyer } from "@/lib/support-handlers";
 import { replyAsBuyer } from "../actions";
 
-export default async function SupportTicketDetailPage({ params }: { params: { ticketId: string } }) {
+export default async function SupportTicketDetailPage(props: { params: Promise<{ ticketId: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/account/support/${params.ticketId}`);

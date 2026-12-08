@@ -4,7 +4,8 @@ import { auth } from "@/auth";
 import { getSurveyEvent, getSurveyResults } from "@/lib/survey-handlers";
 import SurveySummary from "./SurveySummary";
 
-export default async function SurveyResultsPage({ params }: { params: { id: string } }) {
+export default async function SurveyResultsPage(props: { params: Promise<{ id: string }> }) {
+  const params = await props.params;
   const session = await auth();
   if (!session?.user?.id) {
     redirect(`/login?callbackUrl=/dashboard/events/${params.id}/surveys`);

@@ -1,4 +1,4 @@
-import withPWAInit from "next-pwa";
+import withPWAInit from "@ducanh2912/next-pwa";
 import withBundleAnalyzerInit from "@next/bundle-analyzer";
 
 // Session 22 performance audit — `ANALYZE=true npm run build` opens the
@@ -8,19 +8,39 @@ const withBundleAnalyzer = withBundleAnalyzerInit({
   enabled: process.env.ANALYZE === "true",
 });
 
+// @ducanh2912/next-pwa (the maintained fork we migrated to — see
+// DEPLOYMENT.md's upgrade note) moved skipWaiting/runtimeCaching under a
+// nested workboxOptions object; dest/register/disable/cacheOnFrontEndNav
+// stayed top-level. Only the nesting changed, not any of the values below.
 const withPWA = withPWAInit({
   dest: "public",
   register: true,
-  skipWaiting: true,
   disable: process.env.NODE_ENV === "development",
   cacheOnFrontEndNav: true,
-  runtimeCaching: [
+  workboxOptions: {
+    skipWaiting: true,
+    runtimeCaching: [
     {
       urlPattern: /^https:\/\/picsum\.photos\/.*/i,
       handler: "CacheFirst",
       options: {
         cacheName: "eventpass-africa-event-images",
         expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 30 },
+      },
+    },
+    {
+      // Gate-result videos (granted/denied, ScanResultOverlay). denied.mp4
+      // sits just over next-pwa's default 2MB precache ceiling, so the
+      // install-time precache sweep silently drops it — an explicit
+      // CacheFirst runtime route has no such size limit instead: the first
+      // grant and the first denial at a gate cache themselves on that
+      // first view, then replay with zero network for the rest of the
+      // event, same "works offline" guarantee the rest of this app makes.
+      urlPattern: /\/scan-results\/.*\.mp4$/i,
+      handler: "CacheFirst",
+      options: {
+        cacheName: "eventpass-africa-scan-result-media",
+        expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 },
       },
     },
     {
@@ -41,7 +61,8 @@ const withPWA = withPWAInit({
         expiration: { maxEntries: 64, maxAgeSeconds: 60 * 60 * 24 * 7 },
       },
     },
-  ],
+    ],
+  },
 });
 
 const csp = [

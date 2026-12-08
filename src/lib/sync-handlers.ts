@@ -8,11 +8,23 @@ import { CURRENCY_CODES, DEFAULT_CURRENCY } from "@/lib/currency";
 import { getActivePaymentProvider } from "@/lib/payments";
 import { verifyAirpayOrder } from "@/lib/payments/airpay";
 import { normalizeTanzaniaPhone } from "@/lib/sms";
-import { buildOrderConfirmationHtml } from "@/lib/email";
+import { buildOrderConfirmationHtml, buildExhibitorBookingConfirmationHtml } from "@/lib/email";
 import { computeGunTimeOffsetSeconds, computeSplitTimeSeconds } from "@/lib/timing";
 import { EVENT_TYPES } from "@/lib/event-modes";
-import { releaseWaitlistCapacity, convertWaitlistEntry } from "@/lib/waitlist";
+import { releaseWaitlistCapacity, convertWaitlistEntry, sendWaitlistClosureNotifications } from "@/lib/waitlist";
 import { currentPriceCents, validatePricingTiers } from "@/lib/pricing";
+import { sendGroupInvite } from "@/lib/whatsapp-group";
+import { dictionaries, type Locale, type TranslationKey } from "@/lib/i18n";
+import { deriveTicketSecret, verifyRotatingProof, parseScannedTicketCode } from "@/lib/ticket-rotation";
+
+// Pure server-side template lookup, same pattern as waitlist.ts/
+// post-event-memory.ts's own local translate() — no per-user locale exists
+// on User today, so every call site here defaults to "en".
+function translate(locale: Locale, key: TranslationKey, vars?: Record<string, string | number>): string {
+  const template = dictionaries[locale][key] ?? dictionaries.en[key] ?? key;
+  if (!vars) return template;
+  return Object.entries(vars).reduce((acc, [name, value]) => acc.replaceAll(`{${name}}`, String(value)), template as string);
+}
 
 // Core business logic behind POST /api/sync/push, extracted out of the
 // route file so it can be exercised directly in tests without going
@@ -112,7 +124,10 @@ export const payloadSchemas = {
     // itself defaults an unset network to MPESA.
     paymentMethod: z.enum(["AIRPAY_ONLINE", "OFFLINE_DEFERRED"]).optional(),
     phoneNumber: z.string().min(6).max(20).optional(),
-    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL", "HALOTEL"]).optional(),
+    // Airpay Tanzania's only confirmed bankcodes today — see
+    // mapNetworkToBankcode in airpay.ts. HALOTEL/HaloPesa and T-Pesa aren't
+    // available on their side yet, so they're not accepted here either.
+    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL"]).optional(),
     // Session 13 — group/family checkout. When present, every ticket being
     // purchased in this order is named for one member and linked to one
     // shared wallet (see handleSellTickets). memberNames maps 1:1 onto the
@@ -171,15 +186,36 @@ export const payloadSchemas = {
           // Session 27 — FIXED | TIERED, see PricingTier's schema comment.
           pricingStrategy: z.enum(["FIXED", "TIERED"]).optional(),
           pricingTiers: z.array(pricingTierInputSchema).optional(),
+          // Session 29 — see TicketType.physicalCapacity's schema comment.
+          // null clears it (no more density monitoring for this zone).
+          physicalCapacity: z.number().int().min(0).nullable().optional(),
+          // Session 41 — see TicketType.kind's schema comment. Deliberately
+          // excludes "EXHIBITOR_STAFF_PASS" — a client can never create or
+          // edit a companion row directly, only handleEditEvent itself does.
+          kind: z.enum(["GENERAL", "EXHIBITOR_SPACE"]).optional(),
+          exhibitorZone: z.string().max(80).nullable().optional(),
+          dimensionsLabel: z.string().max(60).nullable().optional(),
+          staffPassesPerSpace: z.number().int().min(0).max(50).optional(),
+          // Fungible wallet credit bundled into this ticket type — see
+          // TicketType.includedCreditCents's schema comment. 0/unset = none.
+          includedCreditCents: z.number().int().min(0).optional(),
         })
       )
       .optional(),
     vendorApplicationsOpen: z.boolean().optional(),
     vendorStallFeeCents: z.number().int().min(0).optional(),
+    // Session 41 — see Event.exhibitorBookingEnabled's schema comment.
+    exhibitorBookingEnabled: z.boolean().optional(),
+    exhibitorBookingCutoffHours: z.number().int().min(0).optional(),
     waiverText: z.string().max(8000).nullable().optional(),
     // Session 11 — optional end datetime and the carry-over opt-in toggle.
     endsAt: z.string().nullable().optional(),
     carryOverEnabled: z.boolean().optional(),
+    // Session 37 — organiser opt-in for peer-to-peer wallet transfers.
+    transferEnabled: z.boolean().optional(),
+    // Organiser opt-in for the rotating in-app ticket QR — see
+    // src/lib/ticket-rotation.ts.
+    rotatingQrEnabled: z.boolean().optional(),
     // Session 12 — GENERAL | MARATHON | CONFERENCE. Session 14 added
     // FOOTBALL (display-only, no dedicated tooling — unlike MARATHON).
     // Session 22 added CONCERT | FESTIVAL — see EVENT_TYPES in event-modes.ts,
@@ -319,7 +355,8 @@ export const payloadSchemas = {
     walletClientId: z.string().nullable().optional(),
     amountCents: z.number().int().min(100).max(50000000),
     phoneNumber: z.string().min(6).max(20).optional(),
-    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL", "HALOTEL"]).optional(),
+    // See SELL_TICKETS's own comment on why HALOTEL isn't in this list.
+    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL"]).optional(),
   }),
   CHECK_TOPUP_STATUS: z.object({
     clientId: z.string().min(1),
@@ -357,6 +394,37 @@ export const payloadSchemas = {
     amountCents: z.number().int().min(100).max(50000000),
     phoneNumber: z.string().min(6).max(20),
     mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL", "HALOTEL"]),
+  }),
+  // Session 37 — peer-to-peer wallet transfer (see wallet-transfer.ts). The
+  // recipient is identified by exactly the one field matching `method`; the
+  // server re-resolves it rather than trusting a wallet id from the client,
+  // so a code entered offline is validated at sync time. Amount limits are
+  // deliberately NOT in the schema: a range violation here is a 400 the
+  // outbox drops silently, while the lib reports it as a soft decline the
+  // sender's row can show.
+  INITIATE_WALLET_TRANSFER: z
+    .object({
+      clientId: z.string().min(1),
+      senderWalletId: z.string().min(1),
+      senderWalletClientId: z.string().nullable().optional(),
+      method: z.enum(["NFC", "CODE", "PHONE"]),
+      amountCents: z.number().int().positive(),
+      nfcUid: z.string().min(1).max(100).optional(),
+      code: z.string().min(1).max(20).optional(),
+      phone: z.string().min(6).max(20).optional(),
+    })
+    .refine(
+      (p) => (p.method === "NFC" ? !!p.nfcUid : p.method === "CODE" ? !!p.code : !!p.phone),
+      { message: "Missing the recipient identifier for this transfer method" }
+    ),
+  // Acts on the transfer the INITIATE op created, found via that op's
+  // clientId (which the TRANSFER_OUT row carries) — an offline client never
+  // learns the transfer's server id.
+  COMPLETE_WALLET_TRANSFER: z.object({
+    clientId: z.string().min(1),
+    senderWalletId: z.string().min(1),
+    senderWalletClientId: z.string().nullable().optional(),
+    initiateClientId: z.string().min(1),
   }),
   APPROVE_WITHDRAWAL: z.object({
     clientId: z.string().min(1),
@@ -412,9 +480,40 @@ export const payloadSchemas = {
     walletContributionCents: z.number().int().min(0),
     topUpAmountCents: z.number().int().min(1),
     phoneNumber: z.string().min(6).max(20),
-    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL", "HALOTEL"]).optional(),
+    // See SELL_TICKETS's own comment on why HALOTEL isn't in this list.
+    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL"]).optional(),
     item: z.string().trim().max(120).nullable().optional(),
     attendeeTicketId: z.string().min(1).optional(),
+  }),
+  // Session 28 — vendor terminal Direct Sale: a mobile money charge to a
+  // walk-up customer with no wristband, via an AirPay STK push. No
+  // walletCode/vendorId at all — unlike CHARGE_WALLET/SPLIT_PAYMENT this
+  // never resolves a Wallet or a Vendor stall, only the event and whichever
+  // staff account is operating the terminal (session.user.id server-side).
+  CHARGE_DIRECT_SALE: z.object({
+    clientId: z.string().min(1),
+    eventId: z.string().min(1),
+    eventClientId: z.string().nullable().optional(),
+    amountCents: z.number().int().min(1),
+    customerPhone: z.string().min(6).max(20),
+    // See SELL_TICKETS's own comment on why HALOTEL isn't in this list.
+    mobileNetwork: z.enum(["MPESA", "TIGO", "AIRTEL"]),
+    item: z.string().trim().max(120).nullable().optional(),
+  }),
+  // Dual id/clientId lookup, same shape as CHECK_TOPUP_STATUS/
+  // CHECK_ORDER_PAYMENT_STATUS — the terminal polls this every 5s while a
+  // Direct Sale is PENDING.
+  CHECK_DIRECT_SALE_STATUS: z.object({
+    clientId: z.string().min(1),
+    directSaleId: z.string().min(1),
+    directSaleClientId: z.string().nullable().optional(),
+  }),
+  // Staff "never mind" for a still-PENDING direct sale, same dual-lookup
+  // shape as CANCEL_PENDING_ORDER.
+  CANCEL_DIRECT_SALE: z.object({
+    clientId: z.string().min(1),
+    directSaleId: z.string().min(1),
+    directSaleClientId: z.string().nullable().optional(),
   }),
   SPONSOR_TAP: z.object({
     clientId: z.string().min(1),
@@ -465,6 +564,11 @@ export const payloadSchemas = {
       nfcUid: z.string().min(1).optional(),
       ticketCode: z.string().min(1).max(40).optional(),
       recordedAt: z.string().min(1),
+      // Set only for a "Mark as DNF" tap at the finish timing point — see
+      // ChipTime.dnfReason's own schema comment for what this changes
+      // downstream (excluded from finish/leaderboard ranking, counted as a
+      // DNF with a reason instead).
+      dnfReason: z.string().min(1).max(40).optional(),
     })
     .superRefine((val, ctx) => {
       if (!val.nfcUid && !val.ticketCode) {
@@ -531,13 +635,13 @@ export async function handleCreateEvent(userId: string, organizationId: string, 
     where: { clientId },
     include: {
       ticketTypes: { include: { pricingTiers: true } },
-      organization: { select: { name: true } },
+      organization: { select: { name: true, displayName: true } },
       vendors: { where: { status: "APPROVED" }, select: { id: true, name: true, category: true, boothNumber: true } },
       registrationQuestions: { orderBy: { sortOrder: "asc" } },
     },
   });
   if (existing) {
-    return { ok: true, event: shapeEvent(existing, existing.organization.name) };
+    return { ok: true, event: shapeEvent(existing, existing.organization.name, existing.organization.displayName) };
   }
 
   const baseSlug = slugify(String(payload.title));
@@ -573,16 +677,22 @@ export async function handleCreateEvent(userId: string, organizationId: string, 
     },
     include: {
       ticketTypes: { include: { pricingTiers: true } },
-      organization: { select: { name: true } },
+      organization: { select: { name: true, displayName: true } },
       vendors: { where: { status: "APPROVED" }, select: { id: true, name: true, category: true, boothNumber: true } },
       registrationQuestions: { orderBy: { sortOrder: "asc" } },
     },
   });
 
-  return { ok: true, event: shapeEvent(created, created.organization.name) };
+  return { ok: true, event: shapeEvent(created, created.organization.name, created.organization.displayName) };
 }
 
-export function shapeEvent(e: any, organizerName: string) {
+// Session 39 — orgDisplayName is the Case A branding override (a distinct
+// concept from organizerName above: organizerName is the org's own
+// account/legal name, "hosted by"; orgDisplayName is what should replace
+// the word "Chaap" in attendee-facing copy, and an organiser may set only
+// one or neither). null/undefined means the organiser hasn't configured
+// branding — callers fall back to Chaap's own branding themselves.
+export function shapeEvent(e: any, organizerName: string, orgDisplayName?: string | null) {
   return {
     id: e.id,
     clientId: e.clientId,
@@ -598,6 +708,7 @@ export function shapeEvent(e: any, organizerName: string) {
     status: e.status,
     currency: e.currency,
     carryOverEnabled: e.carryOverEnabled ?? false,
+    transferEnabled: e.transferEnabled ?? false,
     // Session 14 fix — previously missing here, which meant
     // applyEditOrCancelEventResult's full db.events.put(server) silently
     // wiped a MARATHON event's eventType/gunStartAt back to undefined on
@@ -610,11 +721,22 @@ export function shapeEvent(e: any, organizerName: string) {
     // Session 26 — same "missing here wipes it on every round-trip" fix as
     // eventType/gunStartAt above.
     waitlistEnabled: e.waitlistEnabled ?? false,
+    // Session 41 — see TicketType.kind's schema comment.
+    exhibitorBookingEnabled: e.exhibitorBookingEnabled ?? false,
+    exhibitorBookingCutoffHours: e.exhibitorBookingCutoffHours ?? 0,
     organizationId: e.organizationId,
     organizerName,
+    organizationDisplayName: orgDisplayName ?? null,
     createdAt: e.createdAt.toISOString(),
     updatedAt: e.updatedAt.toISOString(),
-    ticketTypes: e.ticketTypes.map((tt: any) => ({
+    // Session 41 — EXHIBITOR_STAFF_PASS companion rows are server-internal
+    // bookkeeping only (see TicketType.kind's schema comment) and must never
+    // reach a buyer-facing surface: filtered out here before anything else
+    // touches this array (public pull, event-editor pull, etc. all go
+    // through shapeEvent).
+    ticketTypes: e.ticketTypes
+      .filter((tt: any) => tt.kind !== "EXHIBITOR_STAFF_PASS")
+      .map((tt: any) => ({
       id: tt.id,
       clientId: tt.clientId,
       name: tt.name,
@@ -632,6 +754,16 @@ export function shapeEvent(e: any, organizerName: string) {
         fromQuantity: pt.fromQuantity,
         priceCents: pt.priceCents,
       })),
+      // Session 29 — see TicketType.physicalCapacity's schema comment.
+      physicalCapacity: tt.physicalCapacity ?? null,
+      // Session 41 — see TicketType.kind's schema comment.
+      kind: tt.kind ?? "GENERAL",
+      exhibitorZone: tt.exhibitorZone ?? null,
+      dimensionsLabel: tt.dimensionsLabel ?? null,
+      staffPassesPerSpace: tt.staffPassesPerSpace ?? 0,
+      // Fungible wallet credit bundled into this ticket type — see
+      // TicketType.includedCreditCents's schema comment.
+      includedCreditCents: tt.includedCreditCents ?? 0,
     })),
     // Public summary shape only (approved vendors, no contact info) — this
     // is the same `events` Dexie table the public pull writes to, so the
@@ -674,6 +806,8 @@ export function shapeOrder(o: any) {
       ticketTypeName: i.ticketType.name,
       quantity: i.quantity,
       unitPriceCents: i.unitPriceCents,
+      // Session 41 — see TicketType.kind's schema comment.
+      ticketTypeKind: i.ticketType.kind ?? "GENERAL",
     })),
     tickets: o.tickets.map((t: any) => ({
       id: t.id,
@@ -715,8 +849,12 @@ export function shapeOrder(o: any) {
 
 // Shared by handleSellTickets' idempotency lookup, its normal order.create,
 // and the immediate-payment-decline branch — all three need the same shape
-// for shapeOrder to work on the result.
-const fullOrderInclude = {
+// for shapeOrder to work on the result. Exported so src/lib/ticket-recovery.ts
+// can query orders the exact same way instead of hand-rolling a second
+// include that could drift from what shapeOrder expects (the way
+// src/app/api/sync/pull/route.ts's own independent myOrders shaping already
+// has).
+export const fullOrderInclude = {
   items: { include: { ticketType: true } },
   tickets: { include: { ticketType: true, ticketGroup: { select: { name: true } } } },
   // organizationId added for handleMarkOrderPaid's ownership check, slug
@@ -724,7 +862,9 @@ const fullOrderInclude = {
   // "Date: ..." line in the WhatsApp order-confirmation message (Session
   // 24) — shapeOrder itself reads none of these, so this is a no-op for
   // every other existing caller.
-  event: { select: { id: true, clientId: true, title: true, organizationId: true, slug: true, startsAt: true } },
+  event: {
+    select: { id: true, clientId: true, title: true, organizationId: true, slug: true, startsAt: true, rotatingQrEnabled: true },
+  },
   registrationAnswers: { include: { question: true } },
 } as const;
 
@@ -766,11 +906,40 @@ export async function handleSellTickets(userId: string, payload: any) {
 
   const items = payload.items as Array<{ ticketTypeId: string; quantity: number; codes?: string[] }>;
 
+  // Session 41 — resolved once, outside the transaction, for two cross-cart
+  // checks that need to see every item's kind at once rather than one at a
+  // time: (a) reject a cart mixing EXHIBITOR_SPACE with GENERAL items, which
+  // keeps "which confirmation template fires" below unambiguous, and (b) the
+  // booking-cutoff check, which must only ever apply to exhibitor-space
+  // purchases. Checked server-side (never trusting a client-side-only
+  // "booking closed" UI state), same discipline as the waiver check above.
+  const itemTicketTypeKinds = await prisma.ticketType.findMany({
+    where: { id: { in: items.map((i) => i.ticketTypeId) } },
+    select: { id: true, kind: true },
+  });
+  const kindById = new Map(itemTicketTypeKinds.map((tt) => [tt.id, tt.kind ?? "GENERAL"]));
+  const hasExhibitorSpaceItem = items.some((i) => kindById.get(i.ticketTypeId) === "EXHIBITOR_SPACE");
+  const hasGeneralItem = items.some((i) => kindById.get(i.ticketTypeId) !== "EXHIBITOR_SPACE");
+  if (hasExhibitorSpaceItem && hasGeneralItem) {
+    return { ok: false, reason: "MIXED_CART_NOT_SUPPORTED" };
+  }
+  if (hasExhibitorSpaceItem && event.exhibitorBookingCutoffHours > 0) {
+    const cutoff = new Date(event.startsAt.getTime() - event.exhibitorBookingCutoffHours * 3600_000);
+    if (new Date() > cutoff) {
+      return { ok: false, reason: "EXHIBITOR_BOOKING_CLOSED" };
+    }
+  }
+
   // AIRPAY_ONLINE charges the buyer BEFORE any inventory is touched — a
   // hard-declined charge (e.g. no phone number) must never reserve tickets.
   // Mirrors handleTopupWallet's exact ordering: initiateCharge happens
   // outside/before the inventory-mutating $transaction.
   let charge: { status: "PAID" | "PENDING" | "FAILED"; reference: string; message?: string } | null = null;
+  // Persisted on the order itself (see Order.buyerPhone's schema comment) so
+  // src/lib/purchase-velocity.ts can look across orders, not just each
+  // user's current (overwritable) User.phone. null for anything that never
+  // collected a checkout phone (OFFLINE_DEFERRED, free tickets, POOL).
+  let buyerPhone: string | null = null;
   if (payload.paymentMethod === "AIRPAY_ONLINE") {
     let precheckTotalCents = 0;
     for (const item of items) {
@@ -781,89 +950,118 @@ export async function handleSellTickets(userId: string, payload: any) {
       if (tt) precheckTotalCents += currentPriceCents(tt, tt.pricingTiers) * item.quantity;
     }
 
-    // Opportunistic capture — this checkout phone number is the only
-    // source SMS notifications have to reach this buyer at all (see
-    // src/lib/sms.ts and User.phone's own doc comment in schema.prisma).
-    // Persisted regardless of how the charge below resolves, so even a
-    // FAILED attempt's retry SMS later in this same function has a number
-    // to send to.
-    const normalizedPhone = normalizeTanzaniaPhone(String(payload.phoneNumber));
-    await prisma.user.update({ where: { id: userId }, data: { phone: normalizedPhone } });
-
-    const provider = getActivePaymentProvider();
-    charge = await provider.initiateCharge({
-      orderClientId: clientId,
-      amountCents: precheckTotalCents,
-      phoneNumber: String(payload.phoneNumber),
-      mobileNetwork: payload.mobileNetwork ? String(payload.mobileNetwork) : undefined,
-      description: `Tickets — ${event.title}`,
-    });
-
-    if (charge.status === "FAILED") {
-      // No inventory was ever reserved — persist a terminal order anyway
-      // (rather than returning ok: false with nothing saved) so the
-      // buyer's optimistic local PENDING order has something real to
-      // reconcile to; see applySellTicketsResult in sync-engine.ts.
-      const failedOrder = await prisma.order.create({
-        data: {
-          clientId,
-          status: "PAYMENT_FAILED",
-          totalCents: precheckTotalCents,
-          currency: event.currency,
-          waiverText: event.waiverText ?? null,
-          waiverAcceptedAt: payload.waiverAccepted ? new Date() : null,
-          paymentMethod: "AIRPAY_ONLINE",
-          providerReference: charge.reference || null,
-          providerMessage: charge.message ?? null,
-          userId,
-          eventId: event.id,
-        },
-        include: fullOrderInclude,
+    // Every selected ticket type is free (e.g. all priceCents 0) — nothing
+    // to charge, so skip AirPay entirely rather than initiating a
+    // zero-amount STK push (the provider isn't guaranteed to handle that
+    // sanely). charge stays null, same as the no-paymentMethod legacy path
+    // below, so the order falls straight through to instant PAID.
+    if (precheckTotalCents > 0) {
+      // Opportunistic capture — this checkout phone number is the only
+      // source SMS notifications have to reach this buyer at all (see
+      // src/lib/sms.ts and User.phone's own doc comment in schema.prisma).
+      // Persisted regardless of how the charge below resolves, so even a
+      // FAILED attempt's retry SMS later in this same function has a number
+      // to send to. `phone` is unique (it also doubles as the phone-OTP
+      // sign-in key — see auth.ts), so this can collide with a different
+      // account that already claimed the same number; never let that fail
+      // the charge over a best-effort contact-info write.
+      const normalizedPhone = normalizeTanzaniaPhone(String(payload.phoneNumber));
+      buyerPhone = normalizedPhone;
+      await prisma.user.update({ where: { id: userId }, data: { phone: normalizedPhone } }).catch((err) => {
+        if (err?.code !== "P2002") throw err;
       });
 
-      const buyer = await prisma.user.findUnique({ where: { id: userId }, select: { email: true, name: true, phone: true } });
-      if (buyer) {
-        const retryUrl = `${process.env.NEXTAUTH_URL ?? ""}/events/${event.slug}`;
-        const declineReason = charge.message ? `: ${charge.message}` : ".";
-        await sendNotification({
-          type: "ORDER_PAYMENT_FAILED",
-          channel: "EMAIL",
-          recipient: buyer.email,
-          subject: `Payment failed for ${event.title}`,
-          body: `Hi ${buyer.name}, your mobile money payment for ${event.title} could not be completed${declineReason} No tickets were issued and nothing was charged. Try again: ${retryUrl}`,
-          html: `<p>Hi ${buyer.name}, your mobile money payment for ${event.title} could not be completed${declineReason}</p><p>No tickets were issued and nothing was charged.</p><p><a href="${retryUrl}">Try again</a></p>`,
+      const provider = getActivePaymentProvider();
+      charge = await provider.initiateCharge({
+        orderClientId: clientId,
+        amountCents: precheckTotalCents,
+        phoneNumber: String(payload.phoneNumber),
+        mobileNetwork: payload.mobileNetwork ? String(payload.mobileNetwork) : undefined,
+        description: `Tickets — ${event.title}`,
+      });
+
+      if (charge.status === "FAILED") {
+        // No inventory was ever reserved — persist a terminal order anyway
+        // (rather than returning ok: false with nothing saved) so the
+        // buyer's optimistic local PENDING order has something real to
+        // reconcile to; see applySellTicketsResult in sync-engine.ts.
+        const failedOrder = await prisma.order.create({
+          data: {
+            clientId,
+            status: "PAYMENT_FAILED",
+            totalCents: precheckTotalCents,
+            currency: event.currency,
+            waiverText: event.waiverText ?? null,
+            waiverAcceptedAt: payload.waiverAccepted ? new Date() : null,
+            paymentMethod: "AIRPAY_ONLINE",
+            buyerPhone,
+            providerReference: charge.reference || null,
+            providerMessage: charge.message ?? null,
+            userId,
+            eventId: event.id,
+          },
+          include: fullOrderInclude,
         });
-        if (buyer.phone) {
+
+        const buyer = await prisma.user.findUnique({ where: { id: userId }, select: { email: true, name: true, phone: true } });
+        if (buyer) {
+          const retryUrl = `${process.env.NEXTAUTH_URL ?? ""}/events/${event.slug}`;
+          const declineReason = charge.message ? `: ${charge.message}` : ".";
           await sendNotification({
             type: "ORDER_PAYMENT_FAILED",
-            channel: "WHATSAPP",
-            recipient: buyer.phone,
-            subject: "Payment failed",
-            body: `❌ Payment failed for ${event.title}. Tap here to try again: ${retryUrl}`,
+            channel: "EMAIL",
+            recipient: buyer.email,
+            subject: `Payment failed for ${event.title}`,
+            body: `Hi ${buyer.name}, your mobile money payment for ${event.title} could not be completed${declineReason} No tickets were issued and nothing was charged. Try again: ${retryUrl}`,
+            html: `<p>Hi ${buyer.name}, your mobile money payment for ${event.title} could not be completed${declineReason}</p><p>No tickets were issued and nothing was charged.</p><p><a href="${retryUrl}">Try again</a></p>`,
           });
+          if (buyer.phone) {
+            await sendNotification({
+              type: "ORDER_PAYMENT_FAILED",
+              channel: "WHATSAPP",
+              recipient: buyer.phone,
+              subject: "Payment failed",
+              body: `❌ Payment failed for ${event.title}. Tap here to try again: ${retryUrl}`,
+            });
+          }
         }
+        return { ok: true, order: shapeOrder(failedOrder), oversold: false, ticketTypeUpdates: [] };
       }
-      return { ok: true, order: shapeOrder(failedOrder), oversold: false, ticketTypeUpdates: [] };
+      // charge.status is PENDING (Airpay's real provider always returns this)
+      // or PAID (the simulator, or a rare synchronous-approve) — fall through
+      // into the normal inventory-reserving transaction either way.
     }
-    // charge.status is PENDING (Airpay's real provider always returns this)
-    // or PAID (the simulator, or a rare synchronous-approve) — fall through
-    // into the normal inventory-reserving transaction either way.
   }
 
   let oversold = false;
   let totalCents = 0;
+  // Accumulated in the main items loop only — never inside the
+  // EXHIBITOR_STAFF_PASS fan-out below, whose synthetic companion rows never
+  // carry credit. Credited after the order resolves (see below).
+  let totalIncludedCreditCents = 0;
   const ticketTypeUpdates: Array<{ id: string; quantitySold: number }> = [];
+  // Ticket types that crossed from "capacity remaining" to "sold out" in
+  // this exact sale — collected inside the transaction (where the
+  // before/after quantitySold values are both at hand) and notified after
+  // it commits, same split as the buyer confirmation below.
+  const soldOutTicketTypeIds: string[] = [];
 
   const { order, discountRejectReason, sharedWallet } = await prisma.$transaction(async (tx) => {
     const orderItemsData: any[] = [];
     const ticketsData: any[] = [];
 
     for (const item of items) {
-      const tt = await tx.ticketType.findUnique({ where: { id: item.ticketTypeId }, include: { pricingTiers: true } });
+      const tt = await tx.ticketType.findUnique({
+        where: { id: item.ticketTypeId },
+        include: { pricingTiers: true, staffPassTicketType: true },
+      });
       if (!tt) continue;
 
       if (tt.quantitySold + item.quantity > tt.quantityTotal) {
         oversold = true;
+      }
+      if (tt.quantitySold < tt.quantityTotal && tt.quantitySold + item.quantity >= tt.quantityTotal) {
+        soldOutTicketTypeIds.push(tt.id);
       }
 
       // Priced against quantitySold as of this read, before the increment
@@ -878,6 +1076,7 @@ export async function handleSellTickets(userId: string, payload: any) {
       ticketTypeUpdates.push({ id: updatedTt.id, quantitySold: updatedTt.quantitySold });
 
       totalCents += unitPriceCents * item.quantity;
+      totalIncludedCreditCents += (tt.includedCreditCents ?? 0) * item.quantity;
       orderItemsData.push({
         ticketTypeId: tt.id,
         quantity: item.quantity,
@@ -892,7 +1091,46 @@ export async function handleSellTickets(userId: string, payload: any) {
           code: item.codes?.[i] ?? generateTicketCode(),
           eventId: event.id,
           ticketTypeId: tt.id,
+          // Default-opted-in whenever the event already has the WhatsApp
+          // group feature on at purchase time — see Event.whatsappGroupLink's
+          // own doc comment on why this doesn't also require a link to be
+          // set yet (the organiser may paste it in later).
+          whatsappGroupOptedIn: event.whatsappGroupEnabled,
         });
+      }
+
+      // Session 41 — bundled exhibitor-staff-pass fan-out. Each booked space
+      // auto-issues staffPassesPerSpace zero-price Tickets against its
+      // auto-managed companion TicketType (see TicketType.kind's schema
+      // comment for why these are real Tickets, not Credential rows: they
+      // need their own scannable code and checkedIn state, which only
+      // Ticket provides). Reuses every piece of state the space's own block
+      // above already set up (oversold/ticketTypeUpdates/orderItemsData/
+      // ticketsData, generateTicketCode) — no new transaction, no new
+      // concurrency handling.
+      if (tt.kind === "EXHIBITOR_SPACE" && tt.staffPassesPerSpace > 0 && tt.staffPassTicketType) {
+        const passTt = tt.staffPassTicketType;
+        const passQty = tt.staffPassesPerSpace * item.quantity;
+
+        if (passTt.quantitySold + passQty > passTt.quantityTotal) {
+          oversold = true;
+        }
+
+        const updatedPassTt = await tx.ticketType.update({
+          where: { id: passTt.id },
+          data: { quantitySold: { increment: passQty } },
+        });
+        ticketTypeUpdates.push({ id: updatedPassTt.id, quantitySold: updatedPassTt.quantitySold });
+
+        orderItemsData.push({ ticketTypeId: passTt.id, quantity: passQty, unitPriceCents: 0 });
+        for (let i = 0; i < passQty; i++) {
+          ticketsData.push({
+            code: generateTicketCode(),
+            eventId: event.id,
+            ticketTypeId: passTt.id,
+            whatsappGroupOptedIn: event.whatsappGroupEnabled,
+          });
+        }
       }
     }
 
@@ -1027,6 +1265,7 @@ export async function handleSellTickets(userId: string, payload: any) {
         discountTicketTypeName: appliedDiscount?.ticketTypeName ?? null,
         discountCents,
         paymentMethod: payload.paymentMethod ?? null,
+        buyerPhone,
         providerReference: charge?.reference ?? null,
         providerMessage: charge?.message ?? null,
         userId,
@@ -1038,6 +1277,16 @@ export async function handleSellTickets(userId: string, payload: any) {
       include: fullOrderInclude,
     });
 
+    if (totalIncludedCreditCents > 0 && (status === "PAID" || status === "NEEDS_REVIEW")) {
+      await creditTicketBundledWallet(tx, {
+        eventId: event.id,
+        ownerUserId: userId,
+        currency: event.currency,
+        orderId: created.id,
+        totalCreditCents: totalIncludedCreditCents,
+      });
+    }
+
     return { order: created, discountRejectReason, sharedWallet: sharedWalletFull };
     // Neon's pooled connection needs `pgbouncer=true` for interactive
     // transactions to commit correctly at all (see DEPLOYMENT.md) — that
@@ -1045,6 +1294,39 @@ export async function handleSellTickets(userId: string, payload: any) {
     // needs more than the 5s default when each statement is a real network
     // round-trip rather than a local one.
   }, { timeout: 15000, maxWait: 10000 });
+
+  // A ticket type that just crossed into sold-out territory — tell the org
+  // OWNER via WhatsApp so they notice before a buyer complains, mirroring
+  // the dashboard's own SoldOutCallout. Idempotent the same way
+  // sendRenewalOffer (season-renewal.ts) is: the ticket type's id rides
+  // inside `subject`, so a NotificationLog row for it already existing is
+  // proof this was sent before — never resent, even on a retried/replayed
+  // call with the same clientId (which wouldn't reach this far a second
+  // time anyway) or a later sale that pushes the same ticket type further
+  // past capacity (oversold).
+  for (const ticketTypeId of soldOutTicketTypeIds) {
+    const subject = `Ticket type sold out — ${ticketTypeId}`;
+    const alreadySent = await prisma.notificationLog.findFirst({
+      where: { type: "TICKET_TYPE_SOLD_OUT", subject },
+    });
+    if (alreadySent) continue;
+
+    const soldOutTt = await prisma.ticketType.findUnique({ where: { id: ticketTypeId }, select: { name: true } });
+    const owner = await prisma.organizationMembership.findFirst({
+      where: { organizationId: event.organizationId, role: "OWNER" },
+      include: { user: { select: { phone: true } } },
+    });
+    if (!soldOutTt || !owner?.user.phone) continue;
+
+    const dashboardLink = `${process.env.NEXTAUTH_URL ?? ""}/dashboard/events/${event.id}`;
+    await sendNotification({
+      type: "TICKET_TYPE_SOLD_OUT",
+      channel: "WHATSAPP",
+      recipient: owner.user.phone,
+      subject,
+      body: `🎟 Your ${soldOutTt.name} tickets for ${event.title} just sold out! Tap here to add more capacity: ${dashboardLink}`,
+    });
+  }
 
   // Session 26 — a buyer who followed their "Join waitlist" notification's
   // purchase link (EventDetailClient passes the entryId straight through)
@@ -1067,20 +1349,49 @@ export async function handleSellTickets(userId: string, payload: any) {
       : "";
     const totalFormatted = formatCents(order.totalCents, event.currency);
     const ticketCodes = order.tickets.map((t) => t.code);
-    await sendNotification({
-      type: "ORDER_CONFIRMATION",
-      channel: "EMAIL",
-      recipient: buyer.email,
-      subject: `Your tickets for ${event.title}`,
-      body: `Hi ${buyer.name}, your order for ${event.title} is confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.${discountLine}${waiverLine}`,
-      html: await buildOrderConfirmationHtml({
-        buyerName: buyer.name,
-        eventTitle: event.title,
-        totalFormatted,
-        ticketCodes,
-        extraLines: [discountLine, waiverLine].map((l) => l.trim()).filter(Boolean),
-      }),
-    });
+    // Session 41 — guaranteed unambiguous by the mixed-cart rejection above:
+    // an order is either entirely EXHIBITOR_SPACE+its staff-pass companions,
+    // or entirely GENERAL, never both.
+    if (hasExhibitorSpaceItem) {
+      const spaces = order.items
+        .filter((i: any) => i.ticketType.kind === "EXHIBITOR_SPACE")
+        .map((i: any) => ({ zone: i.ticketType.exhibitorZone ?? null, label: i.ticketType.name, quantity: i.quantity }));
+      const staffPassCodes = order.tickets
+        .filter((t: any) => t.ticketType.kind === "EXHIBITOR_STAFF_PASS")
+        .map((t: any) => t.code);
+      await sendNotification({
+        type: "EXHIBITOR_BOOKING_CONFIRMATION",
+        channel: "EMAIL",
+        recipient: buyer.email,
+        subject: `Your exhibitor booking for ${event.title}`,
+        body: `Hi ${buyer.name}, your exhibitor space booking for ${event.title} is confirmed. Total: ${totalFormatted}.${discountLine}${waiverLine}`,
+        html: await buildExhibitorBookingConfirmationHtml({
+          buyerName: buyer.name,
+          eventTitle: event.title,
+          totalFormatted,
+          spaces,
+          staffPassCodes,
+        }),
+        organizationId: event.organizationId,
+      });
+    } else {
+      await sendNotification({
+        type: "ORDER_CONFIRMATION",
+        channel: "EMAIL",
+        recipient: buyer.email,
+        subject: `Your tickets for ${event.title}`,
+        body: `Hi ${buyer.name}, your order for ${event.title} is confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.${discountLine}${waiverLine}`,
+        html: await buildOrderConfirmationHtml({
+          buyerName: buyer.name,
+          eventTitle: event.title,
+          totalFormatted,
+          ticketCodes,
+          extraLines: [discountLine, waiverLine].map((l) => l.trim()).filter(Boolean),
+          viewLiveTicketUrl: event.rotatingQrEnabled ? `${process.env.NEXTAUTH_URL ?? ""}/orders/${order.id}` : undefined,
+        }),
+        organizationId: event.organizationId,
+      });
+    }
     if (buyer.phone) {
       const codePart = ticketCodes.length === 1 ? `Code: ${ticketCodes[0]}` : `${ticketCodes.length} tickets confirmed`;
       const orderLink = `${process.env.NEXTAUTH_URL ?? ""}/orders/${order.id}`;
@@ -1091,6 +1402,11 @@ export async function handleSellTickets(userId: string, payload: any) {
         subject: "Order confirmed",
         body: `🎟 Your Chaap ticket is confirmed! Event: ${event.title}, Date: ${formatDate(event.startsAt)}, ${codePart}. Show this at the gate: ${orderLink}`,
       });
+    }
+    if (event.whatsappGroupEnabled && event.whatsappGroupLink) {
+      for (const ticket of order.tickets) {
+        await sendGroupInvite(ticket.id);
+      }
     }
   }
 
@@ -1112,7 +1428,7 @@ export async function handleSellTickets(userId: string, payload: any) {
 }
 
 const ticketInclude = {
-  event: { select: { id: true, organizationId: true } },
+  event: { select: { id: true, organizationId: true, rotatingQrEnabled: true } },
   order: { select: { id: true, status: true } },
   // Session 14 — lets shapeTicket surface isFastTrack on the CHECK_IN
   // response, same field the client already has locally via shapeOrder's
@@ -1137,7 +1453,10 @@ export function shapeTicket(t: any) {
 }
 
 export async function handleCheckIn(userId: string, organizationId: string, payload: any) {
-  const code = String(payload.ticketCode);
+  // The in-app rotating QR (TicketQr.tsx) encodes "<code>:<proof>"; manual
+  // entry and the emailed/PDF QR are always a bare code with no colon, so
+  // this is a no-op for every scan path that existed before rotation did.
+  const { code, proof } = parseScannedTicketCode(String(payload.ticketCode));
   const ticket = await prisma.ticket.findUnique({ where: { code }, include: ticketInclude });
   if (!ticket) {
     return { ok: false, retry: true, reason: "TICKET_NOT_FOUND" };
@@ -1157,8 +1476,42 @@ export async function handleCheckIn(userId: string, organizationId: string, payl
   if (ticket.order.status === "REFUNDED") {
     return { ok: false, reason: "ORDER_REFUNDED" };
   }
+  // AirPay chargeback/reversal (see handlePaymentReversal in
+  // src/lib/payment-reversal.ts) — the order-level status gate already used
+  // for PENDING/PAYMENT_FAILED/REFUNDED above is what "suspends" every
+  // ticket on a reversed order: there's no separate per-ticket status to
+  // keep in sync, and a reversal always covers the whole order anyway.
+  if (ticket.order.status === "REVERSED") {
+    return { ok: false, reason: "ORDER_REVERSED" };
+  }
   if (ticket.checkedIn) {
+    // The strongest live signal of a shared/screenshotted ticket — logged
+    // regardless of whether this particular scan carried a rotating proof,
+    // so it also catches a reused static code. Never allowed to turn a
+    // legitimate re-entry attempt into an error: a logging failure here
+    // must not block the (already informative) alreadyCheckedIn response.
+    const scanner = await prisma.user.findUnique({ where: { id: userId }, select: { name: true, email: true } });
+    await prisma.ticketScanAttempt
+      .create({
+        data: {
+          ticketId: ticket.id,
+          eventId: ticket.event.id,
+          scannedByUserId: userId,
+          scannedByName: scanner?.name ?? scanner?.email ?? "Unknown",
+          deviceId: payload.deviceId ? String(payload.deviceId) : null,
+        },
+      })
+      .catch((err) => console.error("[handleCheckIn] failed to log duplicate scan attempt", err));
     return { ok: true, ticket: shapeTicket(ticket), alreadyCheckedIn: true };
+  }
+  // Only evaluated when the event has opted into rotation AND this scan
+  // actually carried a proof — a non-rotating event's tickets never produce
+  // one, so this can't spuriously reject anything for them.
+  if (ticket.event.rotatingQrEnabled && proof) {
+    const valid = await verifyRotatingProof(await deriveTicketSecret(ticket.id), proof);
+    if (!valid) {
+      return { ok: false, reason: "STALE_QR" };
+    }
   }
   const updated = await prisma.ticket.update({
     where: { id: ticket.id },
@@ -1215,9 +1568,13 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
   if (payload.startsAt !== undefined) data.startsAt = new Date(payload.startsAt);
   if (payload.endsAt !== undefined) data.endsAt = payload.endsAt ? new Date(payload.endsAt) : null;
   if (payload.carryOverEnabled !== undefined) data.carryOverEnabled = Boolean(payload.carryOverEnabled);
+  if (payload.transferEnabled !== undefined) data.transferEnabled = Boolean(payload.transferEnabled);
   if (payload.eventType !== undefined) data.eventType = String(payload.eventType);
   if (payload.vendorApplicationsOpen !== undefined) data.vendorApplicationsOpen = Boolean(payload.vendorApplicationsOpen);
+  if (payload.exhibitorBookingEnabled !== undefined) data.exhibitorBookingEnabled = Boolean(payload.exhibitorBookingEnabled);
+  if (payload.exhibitorBookingCutoffHours !== undefined) data.exhibitorBookingCutoffHours = Number(payload.exhibitorBookingCutoffHours);
   if (payload.waitlistEnabled !== undefined) data.waitlistEnabled = Boolean(payload.waitlistEnabled);
+  if (payload.rotatingQrEnabled !== undefined) data.rotatingQrEnabled = Boolean(payload.rotatingQrEnabled);
   if (payload.vendorStallFeeCents !== undefined) data.vendorStallFeeCents = Number(payload.vendorStallFeeCents);
   if (payload.waiverText !== undefined) {
     data.waiverText = payload.waiverText === null || payload.waiverText === "" ? null : String(payload.waiverText);
@@ -1267,6 +1624,45 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
     }
   }
 
+  // Session 41 — keeps an EXHIBITOR_SPACE row's auto-managed
+  // EXHIBITOR_STAFF_PASS companion (see TicketType.kind's schema comment)
+  // in sync with it: upserted by parentSpaceTicketTypeId (never by
+  // id/clientId — the client never names this row), quantityTotal always
+  // recomputed as spaceQuantityTotal * staffPassesPerSpace. Returns the same
+  // QUANTITY_BELOW_SOLD shape the space's own quantityTotal check above
+  // uses, for the same reason: shrinking capacity below what's already been
+  // issued would silently invalidate already-sold staff passes.
+  async function upsertStaffPassCompanion(
+    space: { id: string; name: string; exhibitorZone: string | null; eventId: string },
+    staffPassesPerSpace: number,
+    spaceQuantityTotal: number
+  ): Promise<{ ok: true } | { ok: false; reason: "QUANTITY_BELOW_SOLD" }> {
+    const targetQuantityTotal = staffPassesPerSpace * spaceQuantityTotal;
+    const existing = await prisma.ticketType.findUnique({ where: { parentSpaceTicketTypeId: space.id } });
+    if (existing) {
+      if (targetQuantityTotal < existing.quantitySold) {
+        return { ok: false, reason: "QUANTITY_BELOW_SOLD" };
+      }
+      await prisma.ticketType.update({
+        where: { id: existing.id },
+        data: { name: `${space.name} — Staff Pass`, exhibitorZone: space.exhibitorZone, quantityTotal: targetQuantityTotal },
+      });
+    } else if (targetQuantityTotal > 0) {
+      await prisma.ticketType.create({
+        data: {
+          eventId: space.eventId,
+          name: `${space.name} — Staff Pass`,
+          priceCents: 0,
+          quantityTotal: targetQuantityTotal,
+          kind: "EXHIBITOR_STAFF_PASS",
+          exhibitorZone: space.exhibitorZone,
+          parentSpaceTicketTypeId: space.id,
+        },
+      });
+    }
+    return { ok: true };
+  }
+
   if (Array.isArray(payload.ticketTypes)) {
     for (const tt of payload.ticketTypes as any[]) {
       const pricingStrategy = String(tt.pricingStrategy ?? "FIXED");
@@ -1286,6 +1682,9 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
           return { ok: false, reason: "QUANTITY_BELOW_SOLD" };
         }
         const newQuantityTotal = Number(tt.quantityTotal);
+        const kind = tt.kind === "EXHIBITOR_SPACE" ? "EXHIBITOR_SPACE" : "GENERAL";
+        const exhibitorZone = tt.exhibitorZone != null ? String(tt.exhibitorZone) : null;
+        const staffPassesPerSpace = Number(tt.staffPassesPerSpace ?? 0);
         await prisma.ticketType.update({
           where: { id: tt.id },
           data: {
@@ -1295,10 +1694,24 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
             quantityTotal: newQuantityTotal,
             isFastTrack: Boolean(tt.isFastTrack ?? false),
             pricingStrategy,
+            physicalCapacity: tt.physicalCapacity != null ? Number(tt.physicalCapacity) : null,
+            kind,
+            exhibitorZone,
+            dimensionsLabel: tt.dimensionsLabel != null ? String(tt.dimensionsLabel) : null,
+            staffPassesPerSpace,
+            includedCreditCents: Number(tt.includedCreditCents ?? 0),
           },
         });
         if (Array.isArray(tt.pricingTiers)) {
           await upsertPricingTiers(tt.id, tt.pricingTiers);
+        }
+        if (kind === "EXHIBITOR_SPACE") {
+          const companionResult = await upsertStaffPassCompanion(
+            { id: tt.id, name: String(tt.name), exhibitorZone, eventId: event.id },
+            staffPassesPerSpace,
+            newQuantityTotal
+          );
+          if (!companionResult.ok) return companionResult;
         }
         // Session 26 — organiser raised capacity on a ticket type that may
         // have a waitlist (e.g. after this same save also flips
@@ -1315,6 +1728,10 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
       } else {
         const existingByClientId = await prisma.ticketType.findUnique({ where: { clientId: String(tt.clientId) } });
         if (!existingByClientId) {
+          const kind = tt.kind === "EXHIBITOR_SPACE" ? "EXHIBITOR_SPACE" : "GENERAL";
+          const exhibitorZone = tt.exhibitorZone != null ? String(tt.exhibitorZone) : null;
+          const staffPassesPerSpace = Number(tt.staffPassesPerSpace ?? 0);
+          const quantityTotal = Number(tt.quantityTotal);
           const createdTt = await prisma.ticketType.create({
             data: {
               clientId: String(tt.clientId),
@@ -1322,13 +1739,29 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
               name: String(tt.name),
               description: String(tt.description ?? ""),
               priceCents: Number(tt.priceCents),
-              quantityTotal: Number(tt.quantityTotal),
+              quantityTotal,
               isFastTrack: Boolean(tt.isFastTrack ?? false),
               pricingStrategy,
+              physicalCapacity: tt.physicalCapacity != null ? Number(tt.physicalCapacity) : null,
+              kind,
+              exhibitorZone,
+              dimensionsLabel: tt.dimensionsLabel != null ? String(tt.dimensionsLabel) : null,
+              staffPassesPerSpace,
+              includedCreditCents: Number(tt.includedCreditCents ?? 0),
             },
           });
           if (Array.isArray(tt.pricingTiers)) {
             await upsertPricingTiers(createdTt.id, tt.pricingTiers);
+          }
+          if (kind === "EXHIBITOR_SPACE") {
+            // A freshly-created space type can never already have sales
+            // against it, so the companion's own create path (not the
+            // QUANTITY_BELOW_SOLD-checked update path) always applies here.
+            await upsertStaffPassCompanion(
+              { id: createdTt.id, name: String(tt.name), exhibitorZone, eventId: event.id },
+              staffPassesPerSpace,
+              quantityTotal
+            );
           }
           ticketTypeIdByClientId.set(String(tt.clientId), createdTt.id);
         } else {
@@ -1470,13 +1903,13 @@ export async function handleEditEvent(userId: string, organizationId: string, pa
     data,
     include: {
       ticketTypes: { include: { pricingTiers: true } },
-      organization: { select: { name: true } },
+      organization: { select: { name: true, displayName: true } },
       vendors: { where: { status: "APPROVED" }, select: { id: true, name: true, category: true, boothNumber: true } },
       registrationQuestions: { orderBy: { sortOrder: "asc" } },
     },
   });
 
-  return { ok: true, event: shapeEvent(updated, updated.organization.name) };
+  return { ok: true, event: shapeEvent(updated, updated.organization.name, updated.organization.displayName) };
 }
 
 export async function handleCancelEvent(userId: string, organizationId: string, payload: any) {
@@ -1493,7 +1926,7 @@ export async function handleCancelEvent(userId: string, organizationId: string, 
     data: { status: "CANCELLED" },
     include: {
       ticketTypes: { include: { pricingTiers: true } },
-      organization: { select: { name: true } },
+      organization: { select: { name: true, displayName: true } },
       vendors: { where: { status: "APPROVED" }, select: { id: true, name: true, category: true, boothNumber: true } },
       registrationQuestions: { orderBy: { sortOrder: "asc" } },
     },
@@ -1514,7 +1947,13 @@ export async function handleCancelEvent(userId: string, organizationId: string, 
     });
   }
 
-  return { ok: true, event: shapeEvent(updated, updated.organization.name) };
+  // Anyone still WAITING on this now-cancelled event is never getting that
+  // spot — tell them right away rather than making them wait for the daily
+  // closure sweep (runWaitlistClosureSweep) to notice. No-op (notifiedCount
+  // 0) on an event nobody was ever waiting on.
+  await sendWaitlistClosureNotifications(event.id);
+
+  return { ok: true, event: shapeEvent(updated, updated.organization.name, updated.organization.displayName) };
 }
 
 export async function handleRefundOrder(userId: string, organizationId: string, payload: any) {
@@ -1617,6 +2056,35 @@ export async function handleCheckOrderPaymentStatus(payload: any) {
 
   const result = await verifyAirpayOrder(order.providerReference);
   if (result.status === "PENDING") {
+    // Still waiting on the buyer's STK-push confirmation after a while —
+    // reassure them so they don't panic and pay a second time. Idempotent
+    // the same way TICKET_TYPE_SOLD_OUT is above: the order id rides inside
+    // `subject`, so a NotificationLog row for it already existing is proof
+    // this was sent before, even across repeated poll calls. Wrapped in its
+    // own try/catch — a notification failure here is never allowed to turn
+    // a successful poll into an error for the caller.
+    if (Date.now() - order.createdAt.getTime() > 60_000) {
+      try {
+        const buyer = await prisma.user.findUnique({ where: { id: order.userId }, select: { phone: true } });
+        if (buyer?.phone) {
+          const subject = `Payment delayed — ${order.id}`;
+          const alreadySent = await prisma.notificationLog.findFirst({
+            where: { type: "PAYMENT_DELAYED", subject },
+          });
+          if (!alreadySent) {
+            await sendNotification({
+              type: "PAYMENT_DELAYED",
+              channel: "WHATSAPP",
+              recipient: buyer.phone,
+              subject,
+              body: translate("en", "paymentDelayed.message"),
+            });
+          }
+        }
+      } catch (err) {
+        console.error(`[sync-handlers] PAYMENT_DELAYED notification failed for order ${order.id}`, err);
+      }
+    }
     return { ok: true, order: shapeOrder(order), ticketTypeUpdates: [] };
   }
 
@@ -1630,25 +2098,69 @@ export async function handleCheckOrderPaymentStatus(payload: any) {
     });
     const fresh = await prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: fullOrderInclude });
     if (res.count > 0) {
+      // Just transitioned PENDING -> PAID by this call (the res.count CAS
+      // above guards against a replayed poll double-crediting) — credit any
+      // bundled ticket credit now, since handleSellTickets skipped it for
+      // this order while it was still PENDING.
+      const totalIncludedCreditCents = sumIncludedCreditCents(fresh.items);
+      if (totalIncludedCreditCents > 0) {
+        await prisma.$transaction((tx) =>
+          creditTicketBundledWallet(tx, {
+            eventId: fresh.event.id,
+            ownerUserId: fresh.userId,
+            currency: fresh.currency,
+            orderId: fresh.id,
+            totalCreditCents: totalIncludedCreditCents,
+          }),
+        );
+      }
       // Only just transitioned to PAID by this call — fire the confirmation
       // that handleSellTickets deferred for a still-PENDING order.
       const buyer = await prisma.user.findUnique({ where: { id: fresh.userId }, select: { email: true, name: true, phone: true } });
       if (buyer) {
         const totalFormatted = formatCents(fresh.totalCents, fresh.currency);
         const ticketCodes = fresh.tickets.map((t) => t.code);
-        await sendNotification({
-          type: "ORDER_CONFIRMATION",
-          channel: "EMAIL",
-          recipient: buyer.email,
-          subject: `Your tickets for ${fresh.event.title}`,
-          body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.`,
-          html: await buildOrderConfirmationHtml({
-            buyerName: buyer.name,
-            eventTitle: fresh.event.title,
-            totalFormatted,
-            ticketCodes,
-          }),
-        });
+        // Session 41 — see the identical branch in handleSellTickets.
+        const isExhibitorBooking = fresh.items.some((i: any) => i.ticketType.kind === "EXHIBITOR_SPACE");
+        if (isExhibitorBooking) {
+          const spaces = fresh.items
+            .filter((i: any) => i.ticketType.kind === "EXHIBITOR_SPACE")
+            .map((i: any) => ({ zone: i.ticketType.exhibitorZone ?? null, label: i.ticketType.name, quantity: i.quantity }));
+          const staffPassCodes = fresh.tickets
+            .filter((t: any) => t.ticketType.kind === "EXHIBITOR_STAFF_PASS")
+            .map((t: any) => t.code);
+          await sendNotification({
+            type: "EXHIBITOR_BOOKING_CONFIRMATION",
+            channel: "EMAIL",
+            recipient: buyer.email,
+            subject: `Your exhibitor booking for ${fresh.event.title}`,
+            body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}.`,
+            html: await buildExhibitorBookingConfirmationHtml({
+              buyerName: buyer.name,
+              eventTitle: fresh.event.title,
+              totalFormatted,
+              spaces,
+              staffPassCodes,
+            }),
+            organizationId: fresh.event.organizationId,
+          });
+        } else {
+          await sendNotification({
+            type: "ORDER_CONFIRMATION",
+            channel: "EMAIL",
+            recipient: buyer.email,
+            subject: `Your tickets for ${fresh.event.title}`,
+            body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.`,
+            html: await buildOrderConfirmationHtml({
+              buyerName: buyer.name,
+              eventTitle: fresh.event.title,
+              totalFormatted,
+              ticketCodes,
+              viewLiveTicketUrl: fresh.event.rotatingQrEnabled ? `${process.env.NEXTAUTH_URL ?? ""}/orders/${fresh.id}` : undefined,
+            }),
+            organizationId: fresh.event.organizationId,
+          });
+        }
         if (buyer.phone) {
           const codePart = ticketCodes.length === 1 ? `Code: ${ticketCodes[0]}` : `${ticketCodes.length} tickets confirmed`;
           const orderLink = `${process.env.NEXTAUTH_URL ?? ""}/orders/${fresh.id}`;
@@ -1808,6 +2320,20 @@ export async function handleMarkOrderPaid(userId: string, organizationId: string
   const fresh = await prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: fullOrderInclude });
 
   if (res.count > 0) {
+    // Same CAS-guarded bundled-credit crediting as
+    // handleCheckOrderPaymentStatus's own PAID branch.
+    const totalIncludedCreditCents = sumIncludedCreditCents(fresh.items);
+    if (totalIncludedCreditCents > 0) {
+      await prisma.$transaction((tx) =>
+        creditTicketBundledWallet(tx, {
+          eventId: fresh.event.id,
+          ownerUserId: fresh.userId,
+          currency: fresh.currency,
+          orderId: fresh.id,
+          totalCreditCents: totalIncludedCreditCents,
+        }),
+      );
+    }
     // Only just transitioned to PAID by this call — same deferred
     // confirmation handleCheckOrderPaymentStatus's own PAID branch sends.
     const buyer = await prisma.user.findUnique({ where: { id: fresh.userId }, select: { email: true, name: true, phone: true } });
@@ -1820,11 +2346,13 @@ export async function handleMarkOrderPaid(userId: string, organizationId: string
         recipient: buyer.email,
         subject: `Your tickets for ${fresh.event.title}`,
         body: `Hi ${buyer.name}, your payment for ${fresh.event.title} was confirmed. Total: ${totalFormatted}. Ticket code(s): ${ticketCodes.join(", ")}.`,
+        organizationId: fresh.event.organizationId,
         html: await buildOrderConfirmationHtml({
           buyerName: buyer.name,
           eventTitle: fresh.event.title,
           totalFormatted,
           ticketCodes,
+          viewLiveTicketUrl: fresh.event.rotatingQrEnabled ? `${process.env.NEXTAUTH_URL ?? ""}/orders/${fresh.id}` : undefined,
         }),
       });
       if (buyer.phone) {
@@ -2213,6 +2741,7 @@ export function shapeWalletTransaction(t: any) {
     item: t.item ?? null,
     spentByTicketId: t.spentByTicketId ?? null,
     spentByMemberName: t.spentByMemberName ?? null,
+    sourceOrderId: t.sourceOrderId ?? null,
     vendorId: t.vendorId,
     vendorName: t.vendor?.name ?? null,
     sponsorId: t.sponsorId,
@@ -2222,6 +2751,45 @@ export function shapeWalletTransaction(t: any) {
     createdAt: t.createdAt.toISOString(),
     updatedAt: t.updatedAt.toISOString(),
   };
+}
+
+// Σ (ticketType.includedCreditCents ?? 0) * quantity over an order's items
+// — used by all three sites below to compute how much fungible credit a
+// just-confirmed order bundles. Takes the already-resolved ticketType per
+// item (never re-queries) so callers can feed it either the in-transaction
+// items loop's own `tt` or fullOrderInclude's `items[].ticketType`.
+function sumIncludedCreditCents(items: Array<{ ticketType?: { includedCreditCents?: number | null } | null; quantity: number }>): number {
+  return items.reduce((sum, item) => sum + (item.ticketType?.includedCreditCents ?? 0) * item.quantity, 0);
+}
+
+// Credits a buyer's event wallet with a confirmed order's bundled ticket
+// credit. Finds-or-creates the wallet by (eventId, ownerUserId) — the same
+// shape as the group-checkout find-or-create above, so a group buyer's
+// shared wallet (if just created) is the same row this finds, never a
+// second wallet. Caller must only call this once totalCreditCents > 0 and
+// the order's status is a confirmed PAID/NEEDS_REVIEW — never PENDING (see
+// TICKET_CREDIT's schema comment for why).
+async function creditTicketBundledWallet(
+  tx: any,
+  params: { eventId: string; ownerUserId: string; currency: string; orderId: string; totalCreditCents: number },
+) {
+  const { eventId, ownerUserId, currency, orderId, totalCreditCents } = params;
+  let wallet = await tx.wallet.findUnique({ where: { eventId_ownerUserId: { eventId, ownerUserId } } });
+  if (!wallet) {
+    wallet = await tx.wallet.create({ data: { code: generateTicketCode(), eventId, ownerUserId, currency } });
+  }
+  await tx.wallet.update({ where: { id: wallet.id }, data: { balanceCents: { increment: totalCreditCents } } });
+  await tx.walletTransaction.create({
+    data: {
+      type: "TICKET_CREDIT",
+      status: "COMPLETED",
+      amountCents: totalCreditCents,
+      currency,
+      walletId: wallet.id,
+      sourceOrderId: orderId,
+      providerMessage: "Ticket-bundled credit",
+    },
+  });
 }
 
 const walletInclude = {
@@ -3425,6 +3993,191 @@ export async function handleSplitPayment(userId: string, organizationId: string,
   };
 }
 
+function shapeDirectSaleTransaction(t: any) {
+  return {
+    id: t.id,
+    clientId: t.clientId,
+    eventId: t.eventId,
+    vendorUserId: t.vendorUserId,
+    amountCents: t.amountCents,
+    currency: t.currency,
+    customerPhone: t.customerPhone,
+    mobileNetwork: t.mobileNetwork,
+    airpayRef: t.airpayRef ?? null,
+    providerReference: t.providerReference ?? null,
+    providerMessage: t.providerMessage ?? null,
+    status: t.status,
+    item: t.item ?? null,
+    createdAt: t.createdAt.toISOString(),
+    resolvedAt: t.resolvedAt ? t.resolvedAt.toISOString() : null,
+  };
+}
+
+// Session 28 — vendor terminal Direct Sale: STK-push a walk-up customer with
+// no wristband. Mirrors handleTopupWallet's exact initiate-then-branch
+// shape (instant PAID vs. PENDING-awaiting-confirmation vs. FAILED), but
+// against the standalone DirectSaleTransaction table instead of
+// WalletTransaction — there's no wallet to credit either way.
+export async function handleChargeDirectSale(userId: string, organizationId: string, payload: any) {
+  const clientId = String(payload.clientId);
+
+  const existing = await prisma.directSaleTransaction.findUnique({ where: { clientId } });
+  if (existing) {
+    if (existing.eventId) {
+      const event = await prisma.event.findUnique({ where: { id: existing.eventId }, select: { organizationId: true } });
+      if (!event || event.organizationId !== organizationId) {
+        return { ok: false, reason: "FORBIDDEN" };
+      }
+    }
+    return { ok: true, transaction: shapeDirectSaleTransaction(existing) };
+  }
+
+  const event = await resolveEventId(String(payload.eventId), payload.eventClientId);
+  if (!event) {
+    return { ok: false, retry: true, reason: "EVENT_NOT_SYNCED_YET" };
+  }
+  if (event.organizationId !== organizationId) {
+    return { ok: false, reason: "FORBIDDEN" };
+  }
+  if (event.status !== "LIVE") {
+    return { ok: false, reason: "EVENT_NOT_LIVE" };
+  }
+
+  const amountCents = Number(payload.amountCents);
+  const customerPhone = String(payload.customerPhone).trim();
+  const mobileNetwork = String(payload.mobileNetwork);
+  const item = payload.item ? String(payload.item).trim() || null : null;
+
+  const provider = getActivePaymentProvider();
+  const charge = await provider.initiateCharge({
+    orderClientId: clientId,
+    amountCents,
+    phoneNumber: customerPhone,
+    mobileNetwork,
+    description: `Direct sale — ${event.title}`,
+  });
+
+  const baseData = {
+    clientId,
+    eventId: event.id,
+    vendorUserId: userId,
+    amountCents,
+    currency: event.currency,
+    customerPhone,
+    mobileNetwork,
+    item,
+    providerReference: charge.reference || null,
+    providerMessage: charge.message ?? null,
+  };
+
+  if (charge.status === "PAID") {
+    const transaction = await prisma.directSaleTransaction.create({
+      data: { ...baseData, status: "CONFIRMED", airpayRef: charge.reference || null, resolvedAt: new Date() },
+    });
+    await sendDirectSaleReceipt(transaction);
+    return { ok: true, transaction: shapeDirectSaleTransaction(transaction) };
+  }
+
+  // PENDING (awaiting the customer's confirmation on their phone) or FAILED
+  // (declined outright, e.g. an invalid number) — the terminal's polling
+  // loop (CHECK_DIRECT_SALE_STATUS) takes it from here for PENDING.
+  const transaction = await prisma.directSaleTransaction.create({
+    data: { ...baseData, status: charge.status === "PENDING" ? "PENDING" : "FAILED", resolvedAt: charge.status === "PENDING" ? null : new Date() },
+  });
+  return { ok: true, transaction: shapeDirectSaleTransaction(transaction) };
+}
+
+// Best-effort SMS receipt via Africa's Talking (src/lib/sms.ts), same
+// silent-skip-if-unconfigured discipline as every other sendNotification
+// call in this file — never blocks/throws the charge itself.
+async function sendDirectSaleReceipt(transaction: { customerPhone: string; amountCents: number; currency: string; mobileNetwork: string }) {
+  await sendNotification({
+    type: "DIRECT_SALE_RECEIPT",
+    channel: "SMS",
+    recipient: transaction.customerPhone,
+    subject: "Payment received",
+    body: `Chaap: payment of ${formatCents(transaction.amountCents, transaction.currency)} received via ${transaction.mobileNetwork}. Thank you!`,
+  });
+}
+
+// Polled every 5s by the terminal while a Direct Sale is PENDING. Mirrors
+// handleCheckTopupStatus's CAS-on-status shape exactly, minus any wallet
+// balance to credit.
+export async function handleCheckDirectSaleStatus(payload: any) {
+  const tx =
+    (await prisma.directSaleTransaction.findUnique({ where: { id: String(payload.directSaleId) } })) ??
+    (payload.directSaleClientId
+      ? await prisma.directSaleTransaction.findUnique({ where: { clientId: String(payload.directSaleClientId) } })
+      : null);
+
+  if (!tx) {
+    return { ok: false, retry: true, reason: "TRANSACTION_NOT_SYNCED_YET" };
+  }
+  if (tx.status !== "PENDING") {
+    return { ok: true, transaction: shapeDirectSaleTransaction(tx) };
+  }
+  if (!tx.providerReference) {
+    return { ok: true, transaction: shapeDirectSaleTransaction(tx) };
+  }
+
+  const result = await verifyAirpayOrder(tx.providerReference);
+  if (result.status === "PENDING") {
+    return { ok: true, transaction: shapeDirectSaleTransaction(tx) };
+  }
+
+  if (result.status === "PAID") {
+    // Compare-and-swap so a racing auto-poll tick can't double-confirm.
+    const updated = await prisma.directSaleTransaction.updateMany({
+      where: { id: tx.id, status: "PENDING" },
+      data: { status: "CONFIRMED", providerMessage: result.message ?? null, airpayRef: result.reference || null, resolvedAt: new Date() },
+    });
+    const fresh = await prisma.directSaleTransaction.findUniqueOrThrow({ where: { id: tx.id } });
+    // Only just transitioned by THIS call — same "only the winner notifies"
+    // discipline as handleCheckTopupStatus.
+    if (updated.count > 0) {
+      await sendDirectSaleReceipt(fresh);
+    }
+    return { ok: true, transaction: shapeDirectSaleTransaction(fresh) };
+  }
+
+  // FAILED
+  await prisma.directSaleTransaction.updateMany({
+    where: { id: tx.id, status: "PENDING" },
+    data: { status: "FAILED", providerMessage: result.message ?? null, resolvedAt: new Date() },
+  });
+  const fresh = await prisma.directSaleTransaction.findUniqueOrThrow({ where: { id: tx.id } });
+  return { ok: true, transaction: shapeDirectSaleTransaction(fresh) };
+}
+
+// Staff "never mind" for a still-PENDING direct sale — same dual-lookup,
+// CAS-if-still-PENDING, idempotent-on-replay shape as
+// handleCancelPendingOrder. No inventory/balance to release, unlike that
+// order-cancellation counterpart.
+export async function handleCancelDirectSale(userId: string, payload: any) {
+  const tx =
+    (await prisma.directSaleTransaction.findUnique({ where: { id: String(payload.directSaleId) } })) ??
+    (payload.directSaleClientId
+      ? await prisma.directSaleTransaction.findUnique({ where: { clientId: String(payload.directSaleClientId) } })
+      : null);
+
+  if (!tx) {
+    return { ok: false, retry: true, reason: "TRANSACTION_NOT_SYNCED_YET" };
+  }
+  if (tx.vendorUserId !== userId) {
+    return { ok: false, reason: "FORBIDDEN" };
+  }
+  if (tx.status !== "PENDING") {
+    return { ok: true, transaction: shapeDirectSaleTransaction(tx) };
+  }
+
+  await prisma.directSaleTransaction.updateMany({
+    where: { id: tx.id, status: "PENDING" },
+    data: { status: "CANCELLED", resolvedAt: new Date() },
+  });
+  const fresh = await prisma.directSaleTransaction.findUniqueOrThrow({ where: { id: tx.id } });
+  return { ok: true, transaction: shapeDirectSaleTransaction(fresh) };
+}
+
 // Buyer-initiated cash-out of a leftover wallet balance. No real
 // disbursement API exists anywhere in this codebase (not even organizer
 // settlements call one — see runSettlement's SIM- reference), so this is
@@ -3753,6 +4506,7 @@ function shapeChipTime(c: any, extra: { athleteName: string; bib: string; ticket
     recordedAt: c.recordedAt.toISOString(),
     gunTimeOffsetSeconds: c.gunTimeOffsetSeconds,
     splitTimeSeconds: c.splitTimeSeconds,
+    dnfReason: c.dnfReason,
     syncedAt: c.syncedAt ? c.syncedAt.toISOString() : null,
     athleteName: extra.athleteName,
     bib: extra.bib,
@@ -3864,6 +4618,7 @@ export async function handleRecordChipTime(organizationId: string, payload: any)
       recordedAt,
       gunTimeOffsetSeconds,
       splitTimeSeconds,
+      dnfReason: payload.dnfReason ? String(payload.dnfReason) : null,
       syncedAt: new Date(),
     },
   });

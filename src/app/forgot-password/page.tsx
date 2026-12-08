@@ -25,7 +25,7 @@ export default function ForgotPasswordPage() {
   return (
     <div className="mx-auto flex min-h-[70vh] max-w-md flex-col justify-center px-4 py-12">
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src="/icon.svg" alt="" className="mb-4 h-12 w-12 rounded-xl" />
+      <img src="/chaap-icon.webp" alt="" className="mb-4 h-12 w-12 rounded-xl" />
       <h1 className="mb-1 text-2xl font-bold">Reset your password</h1>
       <p className="mb-6 text-sm text-muted">
         Enter your account email and we&apos;ll send a reset link.
@@ -40,10 +40,9 @@ export default function ForgotPasswordPage() {
       {submitted ? (
         <div className="card p-6 text-sm">
           <p>
-            If an account exists for that email, a reset link has been sent.
-            During this pilot, no email provider is connected yet — an admin
-            can find the link in the notification log at <code>/admin</code>{" "}
-            and relay it to you.
+            If an account exists for that email, we&apos;ve sent a reset link
+            to it. Check your inbox (and spam folder) — the link expires in
+            an hour.
           </p>
           <Link href="/login" className="btn-secondary mt-4 inline-flex">Back to login</Link>
         </div>

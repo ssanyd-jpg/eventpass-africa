@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { useAppSession } from "@/lib/use-app-session";
 import { formatCents, formatDateTime } from "@/lib/format";
+import { SkeletonPage } from "@/components/Skeleton";
 
 interface MethodRow {
   method: string;
@@ -20,6 +21,7 @@ interface ExceptionRow {
   method: string;
   label: string;
   createdAt: string;
+  source: "TOPUP" | "DIRECT_SALE";
 }
 
 interface AirpayReconciliationPayload {
@@ -94,7 +96,7 @@ export default function AirpayReconciliationPage() {
     );
   }
   if (!data) {
-    return <div className="mx-auto max-w-3xl px-4 py-16 text-center text-muted">Loading…</div>;
+    return <SkeletonPage maxWidth="max-w-3xl" />;
   }
 
   const { summary } = data;
@@ -136,7 +138,7 @@ export default function AirpayReconciliationPage() {
       {summary.methodBreakdown.length === 0 ? (
         <div className="card p-8 text-center text-muted">No confirmed top-ups recorded for this event.</div>
       ) : (
-        <div className="card overflow-x-auto p-0">
+        <div className="card table-wrap overflow-x-auto p-0">
           <table className="w-full text-left text-sm">
             <thead>
               <tr className="border-b border-border text-xs font-medium uppercase tracking-wide text-muted">
@@ -165,14 +167,15 @@ export default function AirpayReconciliationPage() {
         <div className="card p-8 text-center text-muted">Every confirmed top-up has a matching AirPay reference.</div>
       ) : (
         <>
-          <div className="card overflow-x-auto p-0">
+          <div className="card table-wrap overflow-x-auto p-0">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border text-xs font-medium uppercase tracking-wide text-muted">
                   <th className="p-3">Time</th>
-                  <th className="p-3">Wallet</th>
+                  <th className="p-3">Wallet / Phone</th>
                   <th className="p-3 text-right">Amount</th>
                   <th className="p-3">Method</th>
+                  <th className="p-3">Type</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -182,6 +185,13 @@ export default function AirpayReconciliationPage() {
                     <td className="p-3 font-mono">{ex.walletCode}</td>
                     <td className="p-3 text-right tabular-nums">{formatCents(ex.amountCents, c)}</td>
                     <td className="p-3">{ex.label}</td>
+                    <td className="p-3">
+                      {ex.source === "DIRECT_SALE" ? (
+                        <span className="pill">Direct Sale</span>
+                      ) : (
+                        <span className="text-muted">Top-up</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
