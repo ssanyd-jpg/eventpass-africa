@@ -42,6 +42,21 @@ test.describe("event creation", () => {
     await page.getByPlaceholder("Price (TZS)").fill("10000");
     await page.getByPlaceholder("Qty").fill("50");
 
+    // The create form is local-first (src/app/dashboard/events/new/page.tsx):
+    // submitting writes to IndexedDB and queues a CREATE_EVENT outbox op,
+    // then immediately client-side-navigates to the dashboard detail page —
+    // the actual POST to /api/sync/push (the write that makes this event
+    // exist in Postgres, where /events's server-rendered query reads from)
+    // fires ~300ms later, debounced, independently of that navigation. The
+    // old version of this assertion checked the homepage's Dexie-backed
+    // "Your synced events" list (removed in 48cae74), which read this same
+    // local write directly and so never depended on that POST completing —
+    // checking /events for real instead means this push must be awaited
+    // explicitly, or the assertion below races it.
+    const syncPush = page.waitForResponse(
+      (res) => res.url().includes("/api/sync/push") && res.request().method() === "POST",
+      { timeout: 30000 }
+    );
     await page.getByRole("button", { name: "Create event" }).click();
 
     // Submitting IS the publish action — the event is LIVE immediately.
@@ -49,12 +64,13 @@ test.describe("event creation", () => {
     createdEventClientId = page.url().split("/dashboard/events/")[1];
     expect(createdEventClientId).toBeTruthy();
 
-    // The homepage only shows the signed-in buyer's personalized
-    // recommendations (see HomeBrowse), not a full live catalog — /events is
-    // the actual public, status-filtered marketplace this event publishes
-    // to. Searching by this run's unique title also keeps the assertion
-    // correct regardless of pagination on this suite's shared, never-cleaned
-    // test database (see getPublicEvents's own comment on that).
+    const pushResponse = await syncPush;
+    expect(pushResponse.ok()).toBe(true);
+
+    // /events is the actual public, status-filtered marketplace this event
+    // publishes to. Searching by this run's unique title also keeps the
+    // assertion correct regardless of pagination on this suite's shared,
+    // never-cleaned test database (see getPublicEvents's own comment on that).
     await page.goto(`/events?search=${encodeURIComponent(title)}`);
     await expect(page.getByText(title)).toBeVisible({ timeout: 30000 });
   });
