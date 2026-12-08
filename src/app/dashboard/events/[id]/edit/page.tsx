@@ -987,7 +987,7 @@ export default function EditEventPage() {
                       onChange={(e) => updateTicketType(t.key, { includedCreditMajor: e.target.value })}
                     />
                     <p className="text-xs text-muted">
-                      Cashless credit auto-loaded onto the buyer's wallet with this ticket — leave blank for none.
+                      Cashless credit auto-loaded onto the buyer&apos;s wallet with this ticket — leave blank for none.
                     </p>
                   </div>
                   <div className="col-span-2 rounded-lg border border-border p-3 sm:col-span-4">
