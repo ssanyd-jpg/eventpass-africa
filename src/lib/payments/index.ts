@@ -11,9 +11,26 @@ import { bankProvider } from "./bank";
 // today), so it's kept only as a dormant fallback, not a live policy
 // choice. Adding a provider means adding it to one of these lists, not
 // touching the functions below.
-const MOBILE_MONEY_PROVIDERS: PaymentProvider[] = [selcomProvider, airpayProvider];
-const BANK_CARD_PROVIDERS: PaymentProvider[] = [bankProvider];
-const ALL_REAL_PROVIDERS: PaymentProvider[] = [...MOBILE_MONEY_PROVIDERS, ...BANK_CARD_PROVIDERS];
+//
+// Functions, not top-level consts: a provider import (airpayProvider,
+// selcomProvider, bankProvider) must only ever be dereferenced lazily,
+// inside a call — several existing tests fully replace
+// "@/lib/payments/airpay" with vi.mock(() => ({ verifyAirpayOrder: ... }))
+// and never mock "@/lib/payments" itself (they never call
+// getActivePaymentProvider, only verifyAirpayOrder directly). A top-level
+// const here would eagerly read airpayProvider off that mock the moment
+// this module loads — which happens via the shared sync-handlers.ts import
+// graph regardless of whether a given test ever calls a function below —
+// and crash on the mock's missing export. See pending-topups.test.ts.
+function mobileMoneyProviders(): PaymentProvider[] {
+  return [selcomProvider, airpayProvider];
+}
+function bankCardProviders(): PaymentProvider[] {
+  return [bankProvider];
+}
+function allRealProviders(): PaymentProvider[] {
+  return [...mobileMoneyProviders(), ...bankCardProviders()];
+}
 
 /**
  * The single place that decides which payment provider is active for a
@@ -30,7 +47,7 @@ const ALL_REAL_PROVIDERS: PaymentProvider[] = [...MOBILE_MONEY_PROVIDERS, ...BAN
  * to offer the buyer a bank/card choice should ever pass "BANK_CARD".
  */
 export function getActivePaymentProvider(method: PaymentMethodChoice = "MOBILE_MONEY"): PaymentProvider {
-  const candidates = method === "BANK_CARD" ? BANK_CARD_PROVIDERS : MOBILE_MONEY_PROVIDERS;
+  const candidates = method === "BANK_CARD" ? bankCardProviders() : mobileMoneyProviders();
   return candidates.find((p) => p.isConfigured()) ?? simulatedProvider;
 }
 
@@ -48,7 +65,7 @@ export function getActivePaymentProvider(method: PaymentMethodChoice = "MOBILE_M
  * preserves exactly today's behavior for every existing row.
  */
 export function getProviderFor(paymentMethod: string | null | undefined): PaymentProvider {
-  return ALL_REAL_PROVIDERS.find((p) => p.paymentMethod === paymentMethod) ?? airpayProvider;
+  return allRealProviders().find((p) => p.paymentMethod === paymentMethod) ?? airpayProvider;
 }
 
 /**
@@ -61,7 +78,7 @@ export function getProviderFor(paymentMethod: string | null | undefined): Paymen
  * so the caller passes it in — see useOnlineStatus in src/lib/sync-engine.ts.
  */
 export function getPaymentMode(deviceOnline: boolean): "online" | "offline" {
-  return ALL_REAL_PROVIDERS.some((p) => p.isConfigured()) && deviceOnline ? "online" : "offline";
+  return allRealProviders().some((p) => p.isConfigured()) && deviceOnline ? "online" : "offline";
 }
 
 export type { ChargeRequest, ChargeResult, ChargeStatus, PaymentMethodChoice, PaymentProvider } from "./types";
