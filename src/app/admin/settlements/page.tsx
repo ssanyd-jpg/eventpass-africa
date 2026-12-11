@@ -12,6 +12,7 @@ export default async function AdminSettlementsPage() {
         },
       },
       mobileMoneyAccount: true,
+      bankAccount: true,
     },
   });
 
@@ -61,7 +62,9 @@ export default async function AdminSettlementsPage() {
                 {s.organization.membership[0] ? ` (${s.organization.membership[0].user.email})` : ""}
               </p>
               <p className="text-muted">
-                {formatDate(s.createdAt)} · {s.mobileMoneyAccount.provider} · {s.payoutReference}
+                {formatDate(s.createdAt)} ·{" "}
+                {s.mobileMoneyAccount ? s.mobileMoneyAccount.provider : s.bankAccount ? s.bankAccount.bankName : "—"} ·{" "}
+                {s.payoutReference}
               </p>
             </div>
             <p className="font-semibold">{formatCents(s.netCents, s.currency)} net</p>

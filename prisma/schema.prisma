@@ -181,6 +181,7 @@ model Organization {
   invites             OrganizationInvite[]
   events              Event[]
   mobileMoneyAccounts MobileMoneyAccount[]
+  bankAccounts        BankAccount[]
   settlements         Settlement[]
   auditLogs           AuditLog[]
   devices             Device[]
@@ -828,6 +829,32 @@ model MobileMoneyAccount {
   settlements Settlement[]
 }
 
+// The bank-rail counterpart to MobileMoneyAccount, same shape — an
+// organization's payout destination when settling out via the bank
+// aggregator (see src/lib/payments/bank.ts) instead of mobile money. A
+// Settlement points at whichever one it was actually paid out to (see its
+// own comment), so this is a separate model rather than new fields bolted
+// onto MobileMoneyAccount — settlement history must keep recording the
+// exact account money moved to even if the organization's accounts change
+// later.
+model BankAccount {
+  id            String   @id @default(cuid())
+  bankName      String
+  accountNumber String
+  // The registered account holder name — bank transfer disbursement in
+  // Tanzania typically requires this to match the receiving account,
+  // unlike mobile money payouts (MobileMoneyAccount.accountName is
+  // informational there; here it's a transfer precondition).
+  accountName   String
+  isDefault     Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  settlements Settlement[]
+}
+
 model Settlement {
   id               String    @id @default(cuid())
   periodStart      DateTime
@@ -847,8 +874,16 @@ model Settlement {
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id])
 
-  mobileMoneyAccountId String
-  mobileMoneyAccount   MobileMoneyAccount @relation(fields: [mobileMoneyAccountId], references: [id])
+  // Exactly one of these two is set — which rail this settlement was paid
+  // out through. Both nullable (rather than a single polymorphic
+  // "payoutAccountId") because they point at two different models with
+  // different shapes; runSettlement is responsible for enforcing the
+  // exactly-one invariant, Prisma has no declarative way to express it.
+  mobileMoneyAccountId String?
+  mobileMoneyAccount   MobileMoneyAccount? @relation(fields: [mobileMoneyAccountId], references: [id])
+
+  bankAccountId String?
+  bankAccount   BankAccount? @relation(fields: [bankAccountId], references: [id])
 
   items SettlementItem[]
 }
@@ -868,115 +903,115 @@ model SettlementItem {
 // browse but stay visible (badged) to the organization and existing ticket
 // holders.
 model Event {
-  id                         String    @id @default(cuid())
-  clientId                   String?   @unique
-  slug                       String    @unique
-  title                      String
-  description                String
-  category                   String
-  venue                      String
-  city                       String
-  startsAt                   DateTime
+  id                          String    @id @default(cuid())
+  clientId                    String?   @unique
+  slug                        String    @unique
+  title                       String
+  description                 String
+  category                    String
+  venue                       String
+  city                        String
+  startsAt                    DateTime
   // Optional end datetime (Session 11). null = not set — carry-over
   // eligibility then falls back to treating startsAt as the end, so a
   // single-day event still works with no end date entered. Used to decide
   // whether a PREVIOUS event has "ended" for wristband balance carry-over.
-  endsAt                     DateTime?
-  imageUrl                   String
-  status                     String    @default("LIVE")
+  endsAt                      DateTime?
+  imageUrl                    String
+  status                      String    @default("LIVE")
   // Session 12 — GENERAL | MARATHON | CONFERENCE. Session 14 added FOOTBALL
   // (display-only distinction, no dedicated tooling — unlike MARATHON, see
   // below). Plain-string convention, same as every other enum-shaped field
   // in this schema (see MobileMoneyAccount.provider). MARATHON unlocks the
   // timing setup section on the event dashboard, the timing scanner, and
   // the public leaderboard.
-  eventType                  String    @default("GENERAL")
+  eventType                   String    @default("GENERAL")
   // When the race officially started — set once via the "Start gun" action
   // (irreversible; see startGun in src/app/dashboard/events/[id]/timing/
   // actions.ts) and never null again afterward. Every ChipTime's
   // gunTimeOffsetSeconds is computed from this.
-  gunStartAt                 DateTime?
+  gunStartAt                  DateTime?
   // Session 11: organiser opt-in, per event. When true, an attendee
   // registering a wallet here can carry over a positive balance from a
   // wallet they hold at an already-ended event by the same organisation
   // (see handleCarryOverWallet in src/lib/sync-handlers.ts).
-  carryOverEnabled           Boolean   @default(false)
+  carryOverEnabled            Boolean   @default(false)
   // ISO 4217 code. All ticket types on an event share its currency — see
   // CURRENCIES in src/lib/currency.ts for the supported set.
-  currency                   String    @default("TZS")
+  currency                    String    @default("TZS")
   // 0 means no fee — vendors can still apply/be added, just with feeStatus NONE.
-  vendorApplicationsOpen     Boolean   @default(false)
-  vendorStallFeeCents        Int       @default(0)
+  vendorApplicationsOpen      Boolean   @default(false)
+  vendorStallFeeCents         Int       @default(0)
   // null = no waiver required for this event. Live, organizer-editable copy —
   // Order.waiverText snapshots the exact text a given buyer saw/agreed to at
   // purchase time, same reasoning Order.currency snapshots Event.currency.
-  waiverText                 String?
+  waiverText                  String?
   // Session 26 — organiser opt-in for the sold-out waitlist. When true, a
   // ticket type with quantitySold >= quantityTotal shows "Join waitlist"
   // instead of "Sold out" on the public event page (see
   // EventDetailClient.tsx) and freed/added capacity notifies the next
   // WaitlistEntry in queue (see releaseWaitlistCapacity in
   // src/lib/waitlist.ts).
-  waitlistEnabled            Boolean   @default(false)
+  waitlistEnabled             Boolean   @default(false)
   // How many hours before startsAt the waitlist stops sending new "a spot
   // opened up" notifications (see isWithinWaitlistCutoff in waitlist.ts) —
   // an entry notified this close to the event might not have time to act
   // on it. 0 disables the cutoff entirely. An entry this blocks stays
   // WAITING (never expired) until sendWaitlistClosureNotifications tells it
   // it's over once the event actually ends.
-  waitlistCutoffHours        Int       @default(24)
+  waitlistCutoffHours         Int       @default(24)
   // Session 32 — organiser opt-in for peer-to-peer ticket resale (see
   // TicketListing). Off by default. Resale is never above face value; when
   // maxResalePrice is set it lowers that ceiling further (a cap on the
   // asking price of any one ticket, in this event's currency's minor units).
   // null = the face value of the ticket is the only cap.
-  resaleEnabled              Boolean   @default(false)
-  maxResalePrice             Int?
+  resaleEnabled               Boolean   @default(false)
+  maxResalePrice              Int?
   // Session 37 — organiser opt-in for peer-to-peer wallet transfers between
   // wristband holders at this event (see WalletTransfer). Off by default.
-  transferEnabled            Boolean   @default(false)
+  transferEnabled             Boolean   @default(false)
   // Chaap Ads marketplace — plain page-view counter for the public
   // /events/[slug] page (see EventDetailPage), incremented on every load.
   // Backs the "performance" figure on a FeaturedListing's history entry
   // (src/lib/chaap-ads.ts) — good enough for that at-a-glance number; not a
   // deduped/unique-visitor count.
-  viewCount                  Int       @default(0)
+  viewCount                   Int       @default(0)
   // Event WhatsApp group — Africa's Talking's WhatsApp API has no group
   // creation endpoint (see src/lib/whatsapp.ts), so the organiser creates
   // the group manually on their own phone and pastes the invite link here;
   // Chaap's role is only ever relaying that link to opted-in attendees (see
   // src/lib/whatsapp-group.ts). whatsappGroupLink null = not set up yet,
   // even if whatsappGroupEnabled is true.
-  whatsappGroupEnabled       Boolean   @default(false)
-  whatsappGroupLink          String?
+  whatsappGroupEnabled        Boolean   @default(false)
+  whatsappGroupLink           String?
   // Set once the post-event archive message has gone out (idempotency gate
   // for sendGroupArchiveMessage) — never reset.
-  whatsappGroupArchivedAt    DateTime?
+  whatsappGroupArchivedAt     DateTime?
   // Set when the organiser dismisses the "revoke your invite link" reminder
   // banner on the event dashboard (see shouldShowRevokeBanner) — purely a
   // UI acknowledgement, doesn't touch whatsappGroupLink itself.
-  whatsappGroupLinkRevokedAt DateTime?
+  whatsappGroupLinkRevokedAt  DateTime?
   // Organiser opt-in — when true, a ticket viewed in-app (TicketQr.tsx)
   // shows a rotating freshness proof alongside the static code, refreshed
   // every ~45s (see src/lib/ticket-rotation.ts). Off by default: a static
   // QR/manually-typed code/emailed QR all keep working unchanged regardless
   // of this flag — the rotating proof is an additive check handleCheckIn
   // only applies when one is actually present in the scan payload.
-  rotatingQrEnabled          Boolean   @default(false)
+  rotatingQrEnabled           Boolean   @default(false)
   // Session 41 — organiser opt-in for self-service exhibitor/vendor-space
   // booking (distinct from the existing approval-gated vendorApplicationsOpen
   // flow, which is untouched by this and keeps working independently). When
   // true, the public event page renders a zone-grouped booking section for
   // every TicketType with kind="EXHIBITOR_SPACE" (see EventDetailClient.tsx).
   // Off by default: zero behavior change for any existing event.
-  exhibitorBookingEnabled    Boolean   @default(false)
+  exhibitorBookingEnabled     Boolean   @default(false)
   // Hours before startsAt that self-service booking stops accepting new
   // purchases against an EXHIBITOR_SPACE ticket type — same "0 disables the
   // cutoff entirely" semantics as waitlistCutoffHours above. Enforced
   // server-side in handleSellTickets, not just hidden client-side.
-  exhibitorBookingCutoffHours Int      @default(0)
-  createdAt                  DateTime  @default(now())
-  updatedAt                  DateTime  @updatedAt
+  exhibitorBookingCutoffHours Int       @default(0)
+  createdAt                   DateTime  @default(now())
+  updatedAt                   DateTime  @updatedAt
 
   organizationId String
   organization   Organization @relation(fields: [organizationId], references: [id])
@@ -1199,24 +1234,24 @@ model SessionAttendance {
 }
 
 model TicketType {
-  id               String   @id @default(cuid())
-  clientId         String?  @unique
-  name             String
-  description      String   @default("")
-  priceCents       Int
-  quantityTotal    Int
-  quantitySold     Int      @default(0)
-  updatedAt        DateTime @updatedAt
+  id                      String      @id @default(cuid())
+  clientId                String?     @unique
+  name                    String
+  description             String      @default("")
+  priceCents              Int
+  quantityTotal           Int
+  quantitySold            Int         @default(0)
+  updatedAt               DateTime    @updatedAt
   // Session 14 — explicit fast-track opt-in for the gate scanner's VIP
   // signal, independent of naming. A ticket type is also treated as VIP if
   // its name contains "VIP" (case-insensitive) — see isFastTrackTicketType
   // in src/lib/ticket-types.ts, the single source of truth for that OR.
-  isFastTrack      Boolean  @default(false)
+  isFastTrack             Boolean     @default(false)
   // Session 27 — FIXED (use priceCents as-is) | TIERED (use the highest
   // PricingTier whose fromQuantity has been reached — see getCurrentPrice in
   // src/lib/pricing.ts). Plain-string convention, same as every other
   // enum-shaped field in this schema (see MobileMoneyAccount.provider).
-  pricingStrategy  String   @default("FIXED")
+  pricingStrategy         String      @default("FIXED")
   // Session 29 — the codebase has no separate zone/gate model, and a ticket
   // type is already the closest existing "zone" concept (General Admission,
   // VIP, Pitch-side, etc. each sell as their own ticket type and each
@@ -1225,7 +1260,7 @@ model TicketType {
   // sold) — a zone can be sold out on paper while still safely under
   // capacity, or the reverse. null = no crowd-density monitoring for this
   // ticket type (see checkDensityThresholds in src/lib/crowd-density.ts).
-  physicalCapacity Int?
+  physicalCapacity        Int?
   // Session 41 — GENERAL (default, every existing row) | EXHIBITOR_SPACE (an
   // organiser-authored, buyer-purchasable booth/table/stall tier, grouped
   // for display by exhibitorZone) | EXHIBITOR_STAFF_PASS (a server-
@@ -1469,15 +1504,23 @@ model Order {
   // organiser-initiated refund. handleCheckIn blocks on it exactly like
   // REFUNDED — see its own comment for why no separate Ticket-level status
   // exists for this.
-  // paymentMethod is "AIRPAY_ONLINE" | "OFFLINE_DEFERRED" | "POOL" (Session
-  // 40 — created by TicketPool conversion, see convertPoolToOrder in
-  // src/lib/ticket-pool.ts; totalCents was raised across N independent
-  // PoolContribution charges, not one AirPay order, so providerReference/
-  // airpayRef stay null here deliberately — nothing must ever resolve a
-  // single contributor's payment-reversal webhook back onto this order, see
-  // ticket-pool.ts's own header comment) | null (legacy/unspecified — an
-  // order created before this feature, or by a client that didn't opt into
-  // either path).
+  // paymentMethod is "AIRPAY_ONLINE" | "SELCOM_ONLINE" | "BANK_ONLINE" |
+  // "OFFLINE_DEFERRED" | "POOL" (Session 40 — created by TicketPool
+  // conversion, see convertPoolToOrder in src/lib/ticket-pool.ts;
+  // totalCents was raised across N independent PoolContribution charges,
+  // not one aggregator order, so providerReference/airpayRef stay null here
+  // deliberately — nothing must ever resolve a single contributor's
+  // payment-reversal webhook back onto this order, see ticket-pool.ts's own
+  // header comment) | null (legacy/unspecified — an order created before
+  // this feature, or by a client that didn't opt into either path).
+  // SELCOM_ONLINE/BANK_ONLINE are reserved for the multi-aggregator routing
+  // layer (src/lib/payments/index.ts — getActivePaymentProvider/
+  // getProviderFor): each real PaymentProvider stamps its own
+  // .paymentMethod tag here so a PENDING charge's verify/poll side can
+  // route back to whichever provider actually created it. Not yet written
+  // by any call site — selcomProvider/bankProvider are still stubs (see
+  // src/lib/payments/selcom.ts, bank.ts) and every charge today still goes
+  // through AIRPAY_ONLINE or the simulator.
   providerReference      String?
   providerMessage        String?
   paymentMethod          String?
@@ -1627,21 +1670,21 @@ model Ticket {
 // stallFeeCents/currency snapshot Event.vendorStallFeeCents/currency at
 // application time, same reasoning as Order.currency snapshotting Event.currency.
 model Vendor {
-  id                    String    @id @default(cuid())
-  clientId              String?   @unique
-  name                  String
-  category              String // Food | Merchandise | Services | Other
-  description           String    @default("")
-  contactEmail          String    @default("")
-  contactPhone          String    @default("")
-  status                String    @default("PENDING")
-  boothNumber           String?
-  stallFeeCents         Int       @default(0)
-  currency              String    @default("TZS")
-  feeStatus             String    @default("NONE")
-  badgeCode             String?   @unique
-  checkedIn             Boolean   @default(false)
-  checkedInAt           DateTime?
+  id                      String    @id @default(cuid())
+  clientId                String?   @unique
+  name                    String
+  category                String // Food | Merchandise | Services | Other
+  description             String    @default("")
+  contactEmail            String    @default("")
+  contactPhone            String    @default("")
+  status                  String    @default("PENDING")
+  boothNumber             String?
+  stallFeeCents           Int       @default(0)
+  currency                String    @default("TZS")
+  feeStatus               String    @default("NONE")
+  badgeCode               String?   @unique
+  checkedIn               Boolean   @default(false)
+  checkedInAt             DateTime?
   // Vendor-portal self-service settlement — PENDING | PROCESSING | SETTLED.
   // Entirely separate from Settlement/SettlementItem above: those settle the
   // ORGANIZER's ticket-order proceeds out to a mobile money account; this is
@@ -1652,11 +1695,38 @@ model Vendor {
   // later refund/adjustment doesn't silently rewrite a payout that already
   // happened, same "freeze at the moment of action" discipline runSettlement
   // itself uses for organizer settlements.
-  settlementStatus      String    @default("PENDING")
-  settlementAmountCents Int       @default(0)
-  settlementProcessedAt DateTime?
-  createdAt             DateTime  @default(now())
-  updatedAt             DateTime  @updatedAt
+  settlementStatus        String    @default("PENDING")
+  settlementAmountCents   Int       @default(0)
+  settlementProcessedAt   DateTime?
+  // Where settlementAmountCents actually gets paid. A vendor is a single
+  // booth for one event, not a multi-account entity like Organization, so
+  // this is flat fields (matching this model's existing style — see
+  // contactEmail/contactPhone above) rather than a separate account model:
+  // there's no "pick a default among several" need and no settlement
+  // history that must survive the vendor changing their destination later.
+  // payoutMethod is "MOBILE_MONEY" | "BANK" | null (not yet collected — every
+  // vendor today, since no disbursement integration exists yet; see
+  // src/lib/payments/selcom.ts, bank.ts). Sibling fields for the method not
+  // in use stay null rather than being validated against it, same
+  // "store what you're given, enforce intent at the call site" discipline
+  // Order.paymentMethod uses elsewhere in this file.
+  payoutMethod            String?
+  // Till/paybill/merchant number — usually NOT the vendor's personal phone
+  // number; most MNO merchant numbers in Tanzania are dedicated business
+  // numbers distinct from any individual's own line.
+  payoutMobileNumber      String?
+  // "MPESA" | "TIGO" | "AIRTEL" — same enum as ChargeRequest.mobileNetwork
+  // (see src/lib/payments/types.ts); disbursement is routed per-network,
+  // same as collection.
+  payoutMobileNetwork     String?
+  payoutBankName          String?
+  payoutBankAccountNumber String?
+  // Registered account holder name — bank transfer disbursement typically
+  // requires this to match the receiving account (see BankAccount's own
+  // comment on the same requirement for organizers).
+  payoutBankAccountName   String?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 
   eventId String
   event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)

@@ -5,7 +5,11 @@ const PLATFORM_FEE_RATE = 0.08;
 function shapeSettlement(s: {
   id: string;
   organizationId: string;
-  mobileMoneyAccountId: string;
+  // Nullable since schema.prisma's add_vendor_organizer_payout_destinations
+  // migration — exactly one of mobileMoneyAccountId/bankAccountId is set.
+  // runSettlement below only ever writes the mobile-money one today; the
+  // bank-rail payout path isn't wired up yet.
+  mobileMoneyAccountId: string | null;
   periodStart: Date;
   periodEnd: Date;
   currency: string;

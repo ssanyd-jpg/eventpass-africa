@@ -194,6 +194,7 @@ function toLocalSubscriberNumber(phone: string): string {
 
 export const airpayProvider: PaymentProvider = {
   name: "AIRPAY_TZ",
+  paymentMethod: "AIRPAY_ONLINE",
   isConfigured: () => readAirpayCredentials() !== null,
 
   async initiateCharge(req: ChargeRequest): Promise<ChargeResult> {
@@ -255,6 +256,10 @@ export const airpayProvider: PaymentProvider = {
       message: (data.message as string) ?? "Awaiting buyer confirmation on their phone.",
     };
   },
+
+  // verifyAirpayOrder is a function declaration (hoisted), so this reference
+  // is safe despite appearing textually above its definition below.
+  verifyCharge: verifyAirpayOrder,
 };
 
 // Plausible field names Airpay's Order Verification response might use to

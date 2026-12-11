@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
-import { getActivePaymentProvider } from "./index";
+import { getActivePaymentProvider, getProviderFor } from "./index";
 import { simulatedProvider } from "./simulated";
 
 describe("getActivePaymentProvider", () => {
@@ -41,6 +41,34 @@ describe("getActivePaymentProvider", () => {
   it("switches to Airpay once every credential is present", () => {
     for (const k of AIRPAY_VARS) process.env[k] = `test-${k.toLowerCase()}`;
     expect(getActivePaymentProvider().name).toBe("AIRPAY_TZ");
+  });
+
+  it("defaults to the MOBILE_MONEY family when no method is given", () => {
+    expect(getActivePaymentProvider().name).toBe(getActivePaymentProvider("MOBILE_MONEY").name);
+  });
+
+  it("falls back to simulated for BANK_CARD — bankProvider is still a stub", () => {
+    expect(getActivePaymentProvider("BANK_CARD").name).toBe("SIMULATED");
+  });
+});
+
+describe("getProviderFor", () => {
+  it("routes AIRPAY_ONLINE back to airpayProvider", () => {
+    expect(getProviderFor("AIRPAY_ONLINE").name).toBe("AIRPAY_TZ");
+  });
+
+  it("routes SELCOM_ONLINE back to selcomProvider", () => {
+    expect(getProviderFor("SELCOM_ONLINE").name).toBe("SELCOM_TZ");
+  });
+
+  it("routes BANK_ONLINE back to bankProvider", () => {
+    expect(getProviderFor("BANK_ONLINE").name).toBe("BANK_TZ");
+  });
+
+  it("defaults to airpayProvider for null/legacy tags", () => {
+    expect(getProviderFor(null).name).toBe("AIRPAY_TZ");
+    expect(getProviderFor(undefined).name).toBe("AIRPAY_TZ");
+    expect(getProviderFor("OFFLINE_DEFERRED").name).toBe("AIRPAY_TZ");
   });
 });
 
